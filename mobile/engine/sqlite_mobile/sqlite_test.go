@@ -173,3 +173,72 @@ func TestTransactionsAuthorizerAndReadOnlyConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFastBindReleaseMemoryAndZeroLeakStatements(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "perf.db")
+	db, err := Open(ctx, dbPath, OpenOptions{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	// Empty SQL must still fail cleanly without dereferencing nil pointer.
+	if _, err := db.Execute(ctx, ""); err == nil {
+		t.Fatal("expected error for empty SQL")
+	}
+	if _, err := db.Execute(ctx, "   "); err == nil {
+		t.Fatal("expected error for whitespace-only SQL")
+	}
+	// Multiple statements must still be rejected cleanly.
+	if _, err := db.Execute(ctx, "SELECT 1; SELECT 2"); err == nil {
+		t.Fatal("expected error for multiple statements")
+	}
+
+	if _, err := db.Execute(ctx, "CREATE TABLE bench(id INTEGER PRIMARY KEY, s TEXT, n INTEGER, b INTEGER, f REAL)"); err != nil {
+		t.Fatalf("CREATE bench: %v", err)
+	}
+
+	// Repeated parameterized statements exercising fast-path bind (string, int, int64, bool, float64)
+	// and zero-CString SQL prepare/finalize.
+	for i := range 500 {
+		if _, err := db.Execute(
+			ctx,
+			"INSERT INTO bench(s, n, b, f) VALUES (?, ?, ?, ?)",
+			"row-text",
+			i,
+			i%2 == 0,
+			float64(i)*0.5,
+		); err != nil {
+			t.Fatalf("INSERT %d: %v", i, err)
+		}
+	}
+
+	rows, err := db.Query(ctx, "SELECT COUNT(*), SUM(n) FROM bench WHERE b = ? AND s = ?", true, "row-text")
+	if err != nil {
+		t.Fatalf("SELECT bench: %v", err)
+	}
+	if len(rows.Values) != 1 || rows.Values[0][0] != int64(250) {
+		t.Fatalf("unexpected count: %#v", rows.Values)
+	}
+
+	// Verify mobile-tuned per-connection pragmas (temp_store=MEMORY=2, cache_size=-4000).
+	if r, err := db.Query(ctx, "PRAGMA temp_store"); err != nil || len(r.Values) != 1 || r.Values[0][0] != int64(2) {
+		t.Fatalf("expected temp_store=2 (MEMORY), got rows=%#v err=%v", r.Values, err)
+	}
+	if r, err := db.Query(ctx, "PRAGMA cache_size"); err != nil || len(r.Values) != 1 || r.Values[0][0] != int64(-4000) {
+		t.Fatalf("expected cache_size=-4000, got rows=%#v err=%v", r.Values, err)
+	}
+
+	// ReleaseMemory, FlushAndReleaseAll & ReleaseGlobalMemory must succeed without breaking subsequent queries.
+	if err := db.ReleaseMemory(); err != nil {
+		t.Fatalf("ReleaseMemory: %v", err)
+	}
+	FlushAndReleaseAll()
+	_ = ReleaseGlobalMemory(4 << 20)
+
+	rows, err = db.Query(ctx, "SELECT COUNT(*) FROM bench")
+	if err != nil || len(rows.Values) != 1 || rows.Values[0][0] != int64(500) {
+		t.Fatalf("query after ReleaseMemory failed: rows=%#v err=%v", rows.Values, err)
+	}
+}

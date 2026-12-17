@@ -95,14 +95,68 @@ func Version() string {
 	return C.GoString(C.gw_sqlite_libversion())
 }
 
+var (
+	openDBsMu sync.Mutex
+	openDBs   = make(map[*DB]struct{})
+)
+
+func registerOpenDB(d *DB) {
+	openDBsMu.Lock()
+	openDBs[d] = struct{}{}
+	openDBsMu.Unlock()
+}
+
+func unregisterOpenDB(d *DB) {
+	openDBsMu.Lock()
+	delete(openDBs, d)
+	openDBsMu.Unlock()
+}
+
+// ReleaseGlobalMemory asks SQLite to free up to n bytes of non-essential cached
+// page memory across all open connections (e.g., when a mobile app backgrounds
+// or receives a low-memory warning). Returns the number of bytes actually freed.
+func ReleaseGlobalMemory(n int) int {
+	return int(C.gw_sqlite_release_global_memory(C.int(n)))
+}
+
+// FlushAndReleaseAll runs a non-blocking passive WAL checkpoint on every idle
+// read-write connection and releases non-essential cached page memory across
+// all idle open connections. Safe to invoke on mobile background transitions
+// without blocking active queries.
+func FlushAndReleaseAll() {
+	openDBsMu.Lock()
+	snapshot := make([]*DB, 0, len(openDBs))
+	for d := range openDBs {
+		snapshot = append(snapshot, d)
+	}
+	openDBsMu.Unlock()
+
+	for _, d := range snapshot {
+		select {
+		case <-d.gate:
+			if d.conn != nil {
+				if !d.readOnly {
+					C.gw_sqlite_checkpoint_passive(d.conn)
+				}
+				C.gw_sqlite_release_memory(d.conn)
+			}
+			d.gate <- struct{}{}
+		default:
+			// Connection is busy; skip rather than blocking background transition.
+		}
+	}
+	_ = ReleaseGlobalMemory(8 << 20)
+}
+
 // DB is a connection to the embedded SQLite library. It is safe from any
 // goroutine; operations serialize on the connection and may be canceled
 // while waiting for it.
 type DB struct {
-	gate   chan struct{}
-	life   context.Context
-	cancel context.CancelFunc
-	conn   *C.gw_sqlite_conn // guarded by gate; nil once closed
+	gate     chan struct{}
+	life     context.Context
+	cancel   context.CancelFunc
+	conn     *C.gw_sqlite_conn // guarded by gate; nil once closed
+	readOnly bool
 }
 
 // Open opens path (or ":memory:") with the embedded SQLite amalgamation.
@@ -142,8 +196,9 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*DB, error) {
 		return nil, makeSQLiteError(extCode, cmsg)
 	}
 	life, cancel := context.WithCancel(context.Background())
-	db := &DB{conn: conn, gate: make(chan struct{}, 1), life: life, cancel: cancel}
+	db := &DB{conn: conn, gate: make(chan struct{}, 1), life: life, cancel: cancel, readOnly: opts.ReadOnly}
 	db.gate <- struct{}{}
+	registerOpenDB(db)
 	if err := ctx.Err(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -154,6 +209,7 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*DB, error) {
 // Close cancels in-flight operations, waits for their statements to be
 // finalized, and closes the connection. Repeated calls are harmless.
 func (d *DB) Close() error {
+	unregisterOpenDB(d)
 	d.cancel()
 	<-d.gate
 	defer func() { d.gate <- struct{}{} }()
@@ -168,6 +224,15 @@ func (d *DB) Close() error {
 	}
 	d.conn = nil
 	return nil
+}
+
+// ReleaseMemory asks SQLite to release as much non-essential cached memory as
+// possible from this connection without closing it.
+func (d *DB) ReleaseMemory() error {
+	return d.operation(context.Background(), func(func()) error {
+		C.gw_sqlite_release_memory(d.conn)
+		return nil
+	})
 }
 
 // Execute runs exactly one statement with positional parameters.
@@ -360,12 +425,14 @@ func (d *DB) operation(ctx context.Context, fn func(detach func()) error) error 
 		end, done := make(chan struct{}), make(chan struct{})
 		stop := context.AfterFunc(c, func() {
 			defer close(done)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
 			for {
 				C.gw_sqlite_interrupt(conn)
 				select {
 				case <-end:
 					return
-				case <-time.After(10 * time.Millisecond):
+				case <-ticker.C:
 				}
 			}
 		})
@@ -415,8 +482,10 @@ func checkSQL(sql string) error {
 }
 
 func (d *DB) control(sql string) error {
-	csql := C.CString(sql)
-	defer C.free(unsafe.Pointer(csql))
+	var csql *C.char
+	if len(sql) > 0 {
+		csql = (*C.char)(unsafe.Pointer(unsafe.StringData(sql)))
+	}
 	var extCode C.int
 	var cmsg *C.char
 	rc := C.gw_sqlite_control(d.conn, csql, C.int(len(sql)), &extCode, &cmsg)
@@ -430,8 +499,10 @@ func (d *DB) run(sql string, args []any, query bool) (Result, Rows, error) {
 	if err := checkSQL(sql); err != nil {
 		return Result{}, Rows{}, err
 	}
-	csql := C.CString(sql)
-	defer C.free(unsafe.Pointer(csql))
+	var csql *C.char
+	if len(sql) > 0 {
+		csql = (*C.char)(unsafe.Pointer(unsafe.StringData(sql)))
+	}
 
 	var stmt *C.gw_sqlite_stmt
 	var extCode C.int
@@ -508,6 +579,30 @@ func (d *DB) bindParam(stmt *C.gw_sqlite_stmt, idx int, arg any) error {
 	switch v := arg.(type) {
 	case nil:
 		rc = C.gw_sqlite_bind_null(d.conn, stmt, C.int(idx), &extCode, &cmsg)
+	case string:
+		if len(v) > math.MaxInt32 || !utf8.ValidString(v) {
+			return errors.New("text must be UTF-8 and fit in a C int")
+		}
+		var ptr *C.char
+		if len(v) > 0 {
+			ptr = (*C.char)(unsafe.Pointer(unsafe.StringData(v)))
+		}
+		rc = C.gw_sqlite_bind_text(d.conn, stmt, C.int(idx), ptr, C.int(len(v)), &extCode, &cmsg)
+	case int64:
+		rc = C.gw_sqlite_bind_int64(d.conn, stmt, C.int(idx), C.int64_t(v), &extCode, &cmsg)
+	case int:
+		rc = C.gw_sqlite_bind_int64(d.conn, stmt, C.int(idx), C.int64_t(v), &extCode, &cmsg)
+	case bool:
+		n := int64(0)
+		if v {
+			n = 1
+		}
+		rc = C.gw_sqlite_bind_int64(d.conn, stmt, C.int(idx), C.int64_t(n), &extCode, &cmsg)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return errors.New("number must be finite")
+		}
+		rc = C.gw_sqlite_bind_double(d.conn, stmt, C.int(idx), C.double(v), &extCode, &cmsg)
 	case []byte:
 		if len(v) > math.MaxInt32 {
 			return errors.New("BLOB is too large")

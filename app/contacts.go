@@ -43,9 +43,10 @@ type contactsPage struct {
 	unsubID  int64
 	unsubDlg bool
 
-	avatars    map[string]*contactAvatar // by primary address and newest message, as avatarPolicySavedVer was
-	avatarsVer uint64
-	avatarWant []avatarAsk // asked by the rows drawn since the last ContactAvatars call
+	avatars     map[string]*contactAvatar // by primary address and newest message, as avatarPolicySavedVer was
+	avatarOrder []string                  // LRU order for avatars
+	avatarsVer  uint64
+	avatarWant  []avatarAsk // asked by the rows drawn since the last ContactAvatars call
 }
 
 // contactAvatar is a contact's sender avatar once read; nil while it is read,
@@ -130,7 +131,7 @@ func (p *contactsPage) refresh(hints []events.Event) {
 	if slices.ContainsFunc(hints, func(ev events.Event) bool {
 		return ev.Type == events.AddressBooksChanged
 	}) {
-		p.avatars = nil
+		p.clearAvatars()
 	}
 	p.load()
 }
@@ -148,7 +149,7 @@ func (p *contactsPage) syncAddressBooks() {
 		if err != nil && !errors.Is(err, core.ErrNoAddressBooks) {
 			a.toastErr(err)
 		}
-		p.avatars = nil
+		p.clearAvatars()
 		p.load()
 	})
 }
@@ -997,17 +998,24 @@ func (a *App) contacts() *contactsPage { return a.pages[PageContacts].(*contacts
 // avatar is ct's avatar: an enabled address-book card's cached PHOTO first
 // (even with zero received mail), else SenderAvatar of their newest message
 // under the remote-image setting.
+func (p *contactsPage) clearAvatars() {
+	p.avatars = nil
+	p.avatarOrder = nil
+	p.avatarWant = nil
+}
+
 func (p *contactsPage) avatar(ct core.Contact) ui.ImageSource {
 	a, addr := p.a, ct.Address
 	if addr == "" {
 		return nil
 	}
 	if p.avatarsVer != a.avatarPolicySavedVer {
-		p.avatars, p.avatarsVer = nil, a.avatarPolicySavedVer
+		p.avatars, p.avatarOrder, p.avatarsVer = nil, nil, a.avatarPolicySavedVer
 	}
 	// keyed by the newest message too: a sent-only contact's first received mail brings a sender avatar
 	key := addr + "\x00" + strconv.FormatInt(ct.Latest, 10)
 	if av := p.avatars[key]; av != nil {
+		lruTouch(&p.avatarOrder, key)
 		return av.img
 	}
 	if a.avatarPolicyVer != a.avatarPolicySavedVer {
@@ -1017,7 +1025,7 @@ func (p *contactsPage) avatar(ct core.Contact) ui.ImageSource {
 		p.avatars = map[string]*contactAvatar{}
 	}
 	av := &contactAvatar{}
-	p.avatars[key] = av
+	lruPut(p.avatars, &p.avatarOrder, maxAvatarCache, key, av)
 	if len(p.avatarWant) == 0 {
 		a.onUI(p.loadAvatars) // once the frame is drawn, with the other rows' contacts
 	}

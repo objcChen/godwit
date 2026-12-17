@@ -126,7 +126,7 @@ const glassStyle = {
   WebkitBackdropFilter: "blur(16px)",
   display: "none",
   opacity: "1",
-  willChange: "transform, opacity",
+  willChange: "auto",
   contain: "strict",
 } as const;
 
@@ -145,9 +145,11 @@ function applyBand(el: HTMLDivElement | null, r: ReaderGlassRect, prev: ReaderGl
   if (!el) return;
   if (!isVisible(r)) {
     if (el.style.display !== "none") el.style.display = "none";
+    if (el.style.willChange !== "auto") el.style.willChange = "auto";
     return;
   }
   if (el.style.display !== "block") el.style.display = "block";
+  if (el.style.willChange !== "transform, opacity") el.style.willChange = "transform, opacity";
   el.style.transform = `translate3d(${r.x}px, ${r.y}px, 0)`;
   if (r.w !== prev.w) el.style.width = `${r.w}px`;
   if (r.h !== prev.h) el.style.height = `${r.h}px`;
@@ -374,11 +376,19 @@ export function Body({
     const f = frame.current;
     if (!f) return;
     let poll = 0;
+    let attempts = 0;
+    // Cap the rAF fallback so malformed HTML that relocates or swallows the
+    // trailing comment marker can never spin CVDisplayLink / rAF forever.
+    // The iframe `load` listener still wires the document if parsing finishes later.
+    const MAX_READY_FRAMES = 120;
     let wired: Document | null = null;
     let detach = ignore;
     const onLoad = () => {
       const doc = f.contentDocument;
-      if (!doc || doc.lastChild?.nodeValue !== marker || doc.readyState === "loading") return false;
+      if (!doc || doc.readyState === "loading") return false;
+      const hasMarker =
+        doc.lastChild?.nodeValue === marker || doc.body?.lastChild?.nodeValue === marker;
+      if (!hasMarker) return false;
       if (wired !== doc) {
         detach();
         detach = wire(f);
@@ -389,10 +399,18 @@ export function Body({
     // Images can delay load; expose the parsed document as soon as its current marker is present.
     // about:blank or the preceding document can fire load first; only our marker ends the poll.
     const ready = () => {
-      if (!onLoad()) poll = requestAnimationFrame(ready);
+      attempts++;
+      if (!onLoad() && attempts < MAX_READY_FRAMES) {
+        poll = requestAnimationFrame(ready);
+      } else {
+        poll = 0;
+      }
     };
     const loaded = () => {
-      if (onLoad()) cancelAnimationFrame(poll);
+      if (onLoad()) {
+        cancelAnimationFrame(poll);
+        poll = 0;
+      }
     };
     f.addEventListener("load", loaded);
     ready();
@@ -475,7 +493,9 @@ function attach(
   // surfaces (including responsive resize updates).
   // The colour each control was last given, so an unchanged surface writes (and recalcs) nothing.
   const tones = new WeakMap<HTMLElement, string>();
+  const hasFolds = doc.querySelector("details.godwit-quote-fold") !== null;
   const syncFoldControls = () => {
+    if (!hasFolds) return;
     for (const fold of doc.querySelectorAll<HTMLDetailsElement>("details.godwit-quote-fold")) {
       const summary = fold.querySelector<HTMLElement>("summary");
       const rail = fold.querySelector<HTMLElement>(".godwit-quote-rail");

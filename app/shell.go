@@ -143,12 +143,35 @@ func (a *App) setRoute(r Route) {
 	}
 }
 
+// onEvents processes a coalesced burst of events from the event pump in a
+// single UI turn. If every event in the batch only affects reactive status
+// bindings (SyncStarted, deferred SyncFinished) while outside Settings, it
+// uses live.SoftBump so live.Page subtrees do not rebuild.
+func (a *App) onEvents(batch []events.Event) {
+	fullBump := false
+	for _, ev := range batch {
+		if a.onEventStep(ev) {
+			fullBump = true
+		}
+	}
+	if !fullBump {
+		live.SoftBump()
+	}
+}
+
 // onEvent notes ev for the next refresh, at most one per refreshEvery; sync
 // events also update the sync status at once.
 func (a *App) onEvent(ev events.Event) {
+	a.onEventStep(ev)
+}
+
+// onEventStep handles one event and reports whether any live.Page subtree may
+// need a full structural rebuild (false when only reactive live.On/F status
+// bindings such as sidebarFoot's sync indicator changed).
+func (a *App) onEventStep(ev events.Event) bool {
 	if ev.Type == events.MCPHTTPChanged { // only the Local API page shows it: nothing to refresh
 		a.loadMCPHTTP()
-		return
+		return a.route.Page == PageSettings
 	}
 	a.events++
 	if ev.Type == events.DraftsChanged && ev.DraftID != 0 {
@@ -158,34 +181,35 @@ func (a *App) onEvent(ev events.Event) {
 	case events.RunsChanged: // only the Wit sidebar shows it: no refresh of the rest
 		if p, ok := a.pages[PageWit].(*askPage); ok && a.route.Page == PageWit {
 			p.load()
+			return true
 		}
-		return
+		return false
 	case events.MCPSendsChanged: // only the confirmation dialog shows them
 		a.loadMCPSends()
-		return
+		return true
 	case events.ImportProgress: // only its toast shows it; MessagesChanged refreshes the rest
 		a.mail.importProgress(ev)
-		return
+		return true
 	case events.NotificationClicked: // the backend's notification
 		a.NotificationClicked(ev.Notification)
-		return
+		return true
 	case events.OpenRequested: // the backend's tray
 		a.Open(OpenWindow)
-		return
+		return true
 	case events.ComposeRequested: // the backend's tray
 		a.Open(OpenCompose)
-		return
+		return true
 	case events.QuitRequested, events.BackendStopping: // the backend's tray, or the backend going (a quit sent to it, the session ending)
 		if a.quit != nil {
 			a.quit()
 		}
-		return
+		return true
 	case events.AddressBooksChanged:
 		a.mail.reader.avatarsChanged(contactsChanged)
-		a.contacts().avatars = nil
+		a.contacts().clearAvatars()
 	case events.SyncStarted: // only the sync status shows it: nothing it reads changed, so no refresh
 		a.syncing[ev.AccountID] = true
-		return
+		return a.route.Page == PageSettings
 	case events.Dropped: // events were lost: a sync's end may be among them, and a round still running says so again only at its end
 		clear(a.syncing)
 	case events.SyncFinished:
@@ -207,7 +231,7 @@ func (a *App) onEvent(ev events.Event) {
 			// across accounts, and each full refresh read the views.
 			a.countsOwed = true
 			a.trailCounts(countsEvery)
-			return
+			return a.route.Page == PageSettings
 		}
 	case events.SyncFailed:
 		delete(a.syncing, ev.AccountID)
@@ -232,6 +256,7 @@ func (a *App) onEvent(ev events.Event) {
 	a.mail.reader.prefetchEvent(ev) // at once: a refresh may come after the next open
 	a.dirty = append(a.dirty, ev)
 	a.refreshSoon()
+	return true
 }
 
 // refreshSoon refreshes in refreshEvery, with the events noted meanwhile,
@@ -351,7 +376,8 @@ func (a *App) mailWritten() {
 }
 
 // tick redraws once a minute, so the sync age stays current, unless the
-// window is out of sight (SetOffScreen).
+// window is out of sight (SetOffScreen). Outside Settings it uses SoftBump
+// so live.Page subtrees do not rebuild every minute.
 func (a *App) tick() {
 	if a.ticking || a.offScreen {
 		return
@@ -360,23 +386,46 @@ func (a *App) tick() {
 	a.after(time.Minute, func() {
 		a.ticking = false
 		a.tick()
+		if a.route.Page != PageSettings {
+			live.SoftBump()
+		}
 	})
 }
 
 // SetOffScreen tells the App its main window went out of sight (closed to the
-// menu bar or minimized) or came back. Out of sight, what only the screen
-// shows stops: the minute tick, which would rebuild the pages of a hidden
-// window every minute; back, the tick starts again at once. A reader's
-// shell nothing shows is the platform's to drop. UI thread.
+// menu bar or minimized) or came back. Out of sight, UI bumps are suspended,
+// the minute tick stops, and decoded image caches + active reader body views
+// are released to drop GPU/IOSurface & WebKit memory; back, views reopen and
+// one coalesced Bump flushes pending state. UI thread.
 func (a *App) SetOffScreen(off bool) {
-	defer live.Bump() // called from the platform, outside the view's handlers
 	if a.offScreen == off {
 		return
 	}
 	a.offScreen = off
-	if !off {
-		a.tick()
+	if off {
+		live.SetSuspended(true)
+		a.releaseOffScreenCaches()
+		return
 	}
+	a.mail.reader.reopenViews()
+	if a.route.Page == PageWit {
+		if p, ok := a.pages[PageWit].(*askPage); ok {
+			p.ensureView()
+		}
+	}
+	a.tick()
+	live.SetSuspended(false)
+	live.Bump()
+}
+
+// releaseOffScreenCaches frees decoded GPU-backed image caches and active
+// reader body WebViews while the main window is hidden. UI thread.
+func (a *App) releaseOffScreenCaches() {
+	a.mail.forgetListAvatars()
+	a.contacts().clearAvatars()
+	a.palette.clearCards()
+	a.typeIcons, a.typeIconsOrder = nil, nil
+	a.mail.reader.closeViews()
 }
 
 // actionToastTime is how long a toast with an action shows unless it says,
@@ -1151,7 +1200,9 @@ func minuteTick() *ui.Signal[int] {
 	var cancel func()
 	var tick func()
 	tick = func() {
-		n.Set(n.Peek() + 1)
+		if !live.Suspended() {
+			n.Set(n.Peek() + 1)
+		}
 		cancel = c.After(time.Minute, tick)
 	}
 	cancel = c.After(time.Minute, tick)

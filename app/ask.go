@@ -42,6 +42,14 @@ func (p *askPage) refresh(hints []events.Event) {
 	}
 }
 
+// ensureView lazily creates the Wit WebView when returning from off-screen
+// directly onto PageWit.
+func (p *askPage) ensureView() {
+	if p.a.witView == nil && p.a.witOpen != nil {
+		p.version = p.a.witOpen(p.a.route.ConversationID)
+	}
+}
+
 func (p *askPage) load() {
 	a := p.a
 	var cs []core.Conversation

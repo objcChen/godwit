@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -143,6 +144,9 @@ func (s *Service) startImagePrefetch() {
 					}
 					id := queue[i][0]
 					queue[i] = queue[i][1:]
+					if len(queue[i]) == 0 {
+						queue[i] = nil // release backing array once drained
+					}
 					mu.Unlock()
 					if i == 0 {
 						s.prefetchImages(ctx, id)
@@ -192,9 +196,13 @@ func (s *Service) prefetchImages(ctx context.Context, message int64) {
 		if total >= prefetchBytes || ctx.Err() != nil {
 			return
 		}
-		cached := s.images.Cached(u) // a hit transfers nothing
-		if img, err := s.images.Get(ctx, u); err == nil && !cached {
-			total += int64(len(img.Data))
+		if s.images.Cached(u) { // already cached on disk: do not load bytes into Go heap
+			continue
+		}
+		if path, _, _, _, err := s.images.GetFile(ctx, u); err == nil {
+			if fi, serr := os.Stat(path); serr == nil {
+				total += fi.Size()
+			}
 		}
 	}
 }

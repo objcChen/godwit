@@ -238,7 +238,7 @@ func (db *DB) init(ctx context.Context, path string) error {
 	}
 	// Only a new database takes auto_vacuum as set, and only before WAL
 	// writes its header; an older one converts with VACUUM below.
-	pragmas := []string{synchronous, "PRAGMA auto_vacuum = INCREMENTAL", "PRAGMA foreign_keys = ON", "PRAGMA journal_mode = WAL"}
+	pragmas := []string{synchronous, "PRAGMA auto_vacuum = INCREMENTAL", "PRAGMA foreign_keys = ON", "PRAGMA journal_mode = WAL", "PRAGMA temp_store = MEMORY", "PRAGMA cache_size = -4000"}
 	for _, p := range pragmas {
 		if _, err := db.Query(ctx, p); err != nil {
 			return err
@@ -259,6 +259,14 @@ func (db *DB) init(ctx context.Context, path string) error {
 		}
 	}
 	perftrace.Mark("store.migrations")
+	// Ensure hot lookup index on events_log(type, message_id) exists without
+	// bumping user_version so local builds stay forward-compatible with upstream
+	// schema migrations.
+	if tbl, err := db.Query(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events_log'"); err == nil && len(tbl.Values) > 0 {
+		if _, err := db.Execute(ctx, "CREATE INDEX IF NOT EXISTS events_log_type_message ON events_log(type, message_id) WHERE message_id IS NOT NULL"); err != nil {
+			return fmt.Errorf("store: events_log index: %w", err)
+		}
+	}
 	dropBackups(path, cur)
 	err = db.convertAutoVacuum(ctx)
 	perftrace.Mark("store.auto_vacuum")

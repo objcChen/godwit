@@ -34,4 +34,12 @@ class GodwitViewController: CAPBridgeViewController {
     override open func capacitorDidLoad() {
         bridge?.registerPluginInstance(GodwitEnginePlugin())
     }
+
+    override open func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        URLCache.shared.removeAllCachedResponses()
+        DispatchQueue.global(qos: .utility).async {
+            GodwitEngineManager.shared.trimMemory()
+        }
+    }
 }

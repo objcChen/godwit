@@ -572,7 +572,7 @@ func (l *lanes) openReaders() (*readerSet, error) {
 		}
 		c := &conn{db: db, name: spec.name, kind: spec.kind, busyTimeout: spec.busy}
 		opened = append(opened, c)
-		for _, p := range []string{"PRAGMA cache_size = -" + strconv.Itoa(spec.cache), "PRAGMA mmap_size = 0"} {
+		for _, p := range []string{"PRAGMA cache_size = -" + strconv.Itoa(spec.cache), "PRAGMA mmap_size = 0", "PRAGMA temp_store = MEMORY"} {
 			if _, err := l.retryBusy(ctx, c, p, func() error { _, err := db.Query(ctx, p); return err }); err != nil {
 				return fail(err)
 			}

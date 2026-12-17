@@ -58,12 +58,5 @@ const codeMailCond = `EXISTS (SELECT 1 FROM message_labels ml JOIN labels l ON l
 // nothing, how the mail looks speaks instead: its emphasized code, else its
 // one button.
 func signInFinds(subject, text, html string, codeMail bool) (code, link, kind string) {
-	code = mail.SignInCode(subject, text, html)
-	link, kind = mail.ActionLink(subject, text, html)
-	if codeMail && code == "" && link == "" {
-		if code = mail.EmphasizedCode(subject, text, html); code == "" { // a code mail's button is seldom what signs in
-			link, kind = mail.PrimaryButton(subject, text, html)
-		}
-	}
-	return code, link, kind
+	return mail.SignInFinds(subject, text, html, codeMail)
 }

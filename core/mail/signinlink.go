@@ -101,16 +101,21 @@ var resetNamed = ci(resetWords + phraseEnd)
 // in, to confirm a new account's address, or to set a new password, and
 // which it is. Conflicting links are left to the reader rather than guessed.
 func ActionLink(subject, text, htmlBody string) (link, kind string) {
+	pm := newParsedMail(text, htmlBody)
+	return actionLinkParsed(subject, &pm)
+}
+
+func actionLinkParsed(subject string, pm *parsedMail) (link, kind string) {
 	subject = simplified(subject)
 	if replySubject.MatchString(subject) { // a reply's subject is the old mail's
 		subject = ""
 	}
-	body := bodyText(text, htmlBody)
 	if linkAlert.MatchString(subject) { // its links review activity or undo it: "Not you? Change your password"
 		return "", ""
 	}
+	body := pm.body()
 	if linkSubject.MatchString(subject) && (linkDelivery.MatchString(subject) || linkDelivery.MatchString(body)) {
-		if l := oneLink(text, htmlBody, linkLabel, linkLead, true, nil); l != "" {
+		if l := oneLinkParsed(pm, linkLabel, linkLead, true, nil); l != "" {
 			return l, LinkSignIn
 		}
 	}
@@ -119,10 +124,10 @@ func ActionLink(subject, text, htmlBody string) (link, kind string) {
 	}
 	// An explicit button or lead stands alone; a button's fallback line
 	// ("use this link") counts only in mail that is about that, quotes left out.
-	if l := oneLink(text, htmlBody, confirmLabel, confirmLead, confirmContext.MatchString(subject) || confirmContext.MatchString(body), pointsAt(confirmNamed, subject)); l != "" {
+	if l := oneLinkParsed(pm, confirmLabel, confirmLead, confirmContext.MatchString(subject) || confirmContext.MatchString(body), pointsAt(confirmNamed, subject)); l != "" {
 		return l, LinkConfirm
 	}
-	if l := oneLink(text, htmlBody, resetLabel, resetLead, resetContext.MatchString(subject) || resetContext.MatchString(body), pointsAt(resetNamed, subject)); l != "" {
+	if l := oneLinkParsed(pm, resetLabel, resetLead, resetContext.MatchString(subject) || resetContext.MatchString(body), pointsAt(resetNamed, subject)); l != "" {
 		return l, LinkReset
 	}
 	return "", ""
@@ -138,44 +143,63 @@ func pointsAt(action *regexp.Regexp, subject string) func(line string) bool {
 	}
 }
 
-// bodyText is the mail's unquoted text, Traditional read as Simplified.
-func bodyText(text, htmlBody string) string {
-	text, _ = unquoted(text, htmlBody)
-	return simplified(text)
+func (p *parsedMail) linkAnchors() []parsedAnchor {
+	if !p.hasAnchors {
+		p.hasAnchors = true
+		_, doc := p.ensureParsed()
+		if doc != nil {
+			walkNodes(doc, func(n *html.Node) {
+				if n.Type != html.ElementNode || n.Data != "a" {
+					return
+				}
+				var lbl string
+				lblComputed := false
+				for _, attr := range n.Attr {
+					if attr.Key != "href" {
+						continue
+					}
+					u, err := url.Parse(strings.TrimSpace(attr.Val))
+					if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+						continue
+					}
+					if !lblComputed {
+						lbl = simplified(label(n))
+						lblComputed = true
+					}
+					p.anchors = append(p.anchors, parsedAnchor{label: lbl, href: u.String()})
+				}
+			})
+		}
+	}
+	return p.anchors
 }
 
-// oneLink is the one https link whose button label matches labelRE, or that
-// follows a colon after leadRE in the text (or after a button fallback line,
-// when fallback, or a line pointer accepts); "" for none or several.
-func oneLink(text, htmlBody string, labelRE, leadRE *regexp.Regexp, fallback bool, pointer func(string) bool) string {
-	plain := text
-	text, doc := unquoted(text, htmlBody)
-	if htmlBody != "" && doc == nil {
+// oneLinkParsed is the one https link whose button label matches labelRE, or
+// that follows a colon after leadRE in the text (or after a button fallback
+// line, when fallback, or a line pointer accepts); "" for none or several.
+func oneLinkParsed(pm *parsedMail, labelRE, leadRE *regexp.Regexp, fallback bool, pointer func(string) bool) string {
+	_, doc := pm.ensureParsed()
+	if pm.htmlBody != "" && doc == nil {
 		return ""
 	}
 	link, conflict := "", false
+	addNormalized := func(s string) {
+		if link != "" && link != s {
+			conflict = true
+		}
+		link = s
+	}
 	add := func(raw string) {
 		u, err := url.Parse(strings.TrimSpace(raw))
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 			return
 		}
-		if link != "" && link != u.String() {
-			conflict = true
-		}
-		link = u.String()
+		addNormalized(u.String())
 	}
-	if doc != nil {
-		walkNodes(doc, func(n *html.Node) {
-			if n.Type != html.ElementNode || n.Data != "a" {
-				return
-			}
-			l := simplified(label(n))
-			for _, attr := range n.Attr {
-				if attr.Key == "href" && (labelRE.MatchString(l) || fallback && fallbackLabel.MatchString(l)) {
-					add(attr.Val)
-				}
-			}
-		})
+	for _, a := range pm.linkAnchors() {
+		if labelRE.MatchString(a.label) || fallback && fallbackLabel.MatchString(a.label) {
+			addNormalized(a.href)
+		}
 	}
 	if link != "" || conflict { // a labelled button says it best; text the HTML writes out is a fallback
 		return pick(link, conflict)
@@ -190,23 +214,26 @@ func oneLink(text, htmlBody string, labelRE, leadRE *regexp.Regexp, fallback boo
 		return leadRE.MatchString(s) || fallback && buttonFallback.MatchString(s) || pointer != nil && pointer(s)
 	}
 	quoted := func(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), ">") }
-	scan := func(text string) {
-		lines := strings.Split(simplified(text), "\n")
+	scanLines := func(lines []string) {
 		for i, line := range lines {
 			if quoted(line) {
 				continue
 			}
 			var urls []string
-			if loc := plainURL.FindStringIndex(line); loc != nil {
+			var loc []int
+			if strings.Contains(line, "https://") {
+				loc = plainURL.FindStringIndex(line)
+			}
+			if loc != nil {
 				if leads(strings.TrimRight(line[:loc[0]], " \t<\"'(（「【[")) {
 					urls = urlsOf(line)
 				}
-			} else if leads(line) {
+			} else {
 				next := i + 1
 				for next < len(lines) && strings.TrimSpace(lines[next]) == "" { // paragraphs have a blank line between
 					next++
 				}
-				if next < len(lines) && !quoted(lines[next]) {
+				if next < len(lines) && !quoted(lines[next]) && strings.Contains(lines[next], "https://") && leads(line) {
 					urls = urlsOf(lines[next])
 				}
 			}
@@ -215,9 +242,13 @@ func oneLink(text, htmlBody string, labelRE, leadRE *regexp.Regexp, fallback boo
 			}
 		}
 	}
-	scan(text)
-	if link == "" && !conflict && htmlBody != "" && plain != "" { // an image-only button may leave the URL to the text part
-		scan(beforeReply(plain))
+	if lines, ok := pm.lines(); ok {
+		scanLines(lines)
+	}
+	if link == "" && !conflict && pm.htmlBody != "" && pm.plain != "" { // an image-only button may leave the URL to the text part
+		if lines, ok := pm.fallbackPlainLines(); ok {
+			scanLines(lines)
+		}
 	}
 	return pick(link, conflict)
 }

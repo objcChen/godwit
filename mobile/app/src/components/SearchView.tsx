@@ -29,7 +29,9 @@ export const SearchView: React.FC = () => {
       setHasSearched(false);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(async () => {
+      if (cancelled) return;
       setLoading(true);
       setHasSearched(true);
       try {
@@ -42,13 +44,20 @@ export const SearchView: React.FC = () => {
           HasAttachments: hasAttachments || undefined,
         };
         const res = await rpc.searchWith(q, 50);
-        setResults(res ?? []);
+        if (!cancelled) {
+          setResults(res ?? []);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     }, 220);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [queryText, unreadOnly, starredOnly, hasAttachments, accountId, labelId, hasFilters]);
 
   return (

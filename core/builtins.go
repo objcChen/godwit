@@ -1,6 +1,7 @@
 package core
 
 import (
+	"container/list"
 	"context"
 	"slices"
 
@@ -8,6 +9,70 @@ import (
 	"github.com/godwit-email/godwit/core/plugins"
 	"github.com/godwit-email/godwit/core/store"
 )
+
+const maxTagCacheEntries = 512
+
+type tagCacheKey struct {
+	id       int64
+	codeMail bool
+}
+
+type tagCacheEntry struct {
+	key  tagCacheKey
+	tags []Tag
+}
+
+// builtinTagCache is a bounded O(1) LRU cache for built-in PluginTags results.
+type builtinTagCache struct {
+	limit int
+	order *list.List
+	items map[tagCacheKey]*list.Element
+}
+
+func newBuiltinTagCache(limit int) *builtinTagCache {
+	return &builtinTagCache{
+		limit: limit,
+		order: list.New(),
+		items: make(map[tagCacheKey]*list.Element, min(limit, 64)),
+	}
+}
+
+func (c *builtinTagCache) get(k tagCacheKey) ([]Tag, bool) {
+	if c == nil {
+		return nil, false
+	}
+	el, ok := c.items[k]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(el)
+	return slices.Clone(el.Value.(*tagCacheEntry).tags), true
+}
+
+func (c *builtinTagCache) put(k tagCacheKey, tags []Tag) {
+	if c == nil || c.limit <= 0 {
+		return
+	}
+	if el, ok := c.items[k]; ok {
+		el.Value.(*tagCacheEntry).tags = slices.Clone(tags)
+		c.order.MoveToFront(el)
+		return
+	}
+	if c.order.Len() >= c.limit {
+		if back := c.order.Back(); back != nil {
+			c.order.Remove(back)
+			delete(c.items, back.Value.(*tagCacheEntry).key)
+		}
+	}
+	el := c.order.PushFront(&tagCacheEntry{key: k, tags: slices.Clone(tags)})
+	c.items[k] = el
+}
+
+func (s *Service) invalidateTagCache() {
+	s.tagCacheMu.Lock()
+	s.tagCache = nil
+	s.tagCacheMu.Unlock()
+}
 
 // A built-in plugin ships inside Godwit as Go code: listed and switched with
 // the installed plugins (ListPlugins, SetPluginEnabled), on unless the user
@@ -201,19 +266,17 @@ func (s *Service) setBuiltinEnabled(ctx context.Context, name string, on bool) e
 	if !on {
 		off = append(off, name)
 	}
-	return s.writeList(ctx, builtinsOff, off)
+	if err := s.writeList(ctx, builtinsOff, off); err != nil {
+		return err
+	}
+	s.invalidateTagCache()
+	return nil
 }
 
 // builtinTags are the tags of the built-in plugins that are on. They read
 // the stored body, links intact: the plugins' copy is sanitized.
 func (s *Service) builtinTags(ctx context.Context, id int64) ([]Tag, error) {
-	rows, err := s.db.Query(ctx, "SELECT subject, "+bodyText("m")+", "+bodyHTML("m")+", "+codeMailCond+" FROM messages m WHERE id = ?", id)
-	if err != nil || len(rows.Values) == 0 {
-		return nil, err
-	}
-	m := plugins.MailMessage{ID: id, Subject: store.Str(rows.Values[0][0]), Text: store.BodyString(rows.Values[0][1]), HTML: store.BodyString(rows.Values[0][2])}
-	codeMail := store.Int(rows.Values[0][3]) != 0
-	var out []Tag
+	var active []builtinPlugin
 	for _, b := range builtinPlugins {
 		if b.tags == nil {
 			continue
@@ -222,14 +285,44 @@ func (s *Service) builtinTags(ctx context.Context, id int64) ([]Tag, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !on {
-			continue
+		if on {
+			active = append(active, b)
 		}
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+	metaRows, err := s.db.Query(ctx, "SELECT "+codeMailCond+" FROM messages m WHERE id = ?", id)
+	if err != nil || len(metaRows.Values) == 0 {
+		return nil, err
+	}
+	codeMail := store.Int(metaRows.Values[0][0]) != 0
+	key := tagCacheKey{id: id, codeMail: codeMail}
+	s.tagCacheMu.Lock()
+	if cached, ok := s.tagCache.get(key); ok {
+		s.tagCacheMu.Unlock()
+		return cached, nil
+	}
+	s.tagCacheMu.Unlock()
+
+	rows, err := s.db.Query(ctx, "SELECT subject, "+bodyText("m")+", "+bodyHTML("m")+" FROM messages m WHERE id = ?", id)
+	if err != nil || len(rows.Values) == 0 {
+		return nil, err
+	}
+	m := plugins.MailMessage{ID: id, Subject: store.Str(rows.Values[0][0]), Text: store.BodyString(rows.Values[0][1]), HTML: store.BodyString(rows.Values[0][2])}
+	var out []Tag
+	for _, b := range active {
 		for _, t := range b.tags(m, codeMail) {
 			t.Plugin, t.Builtin = b.name, true
 			out = append(out, t)
 		}
 	}
+	s.tagCacheMu.Lock()
+	if s.tagCache == nil {
+		s.tagCache = newBuiltinTagCache(maxTagCacheEntries)
+	}
+	s.tagCache.put(key, out)
+	s.tagCacheMu.Unlock()
 	return out, nil
 }
 

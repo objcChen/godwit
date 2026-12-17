@@ -39,7 +39,7 @@ export function rewriteEmailHtml(
       }
       if (/^(https?:\/\/|godwit-img:\/\/)/i.test(trimmed)) {
         const proxied = buildImageUrl(trimmed);
-        return `${prefix}${quote}${proxied}${quote}`;
+        return `${prefix}${quote}${proxied}${quote} loading="lazy" decoding="async"`;
       }
       return full;
     },
@@ -127,14 +127,36 @@ export function buildMobileEmailSrcDoc(opts: RenderEmailOptions): string {
 <body>
   <div id="godwit-mail-root">${bodyContent}</div>
   <script>
-    function reportHeight() {
-      var h = document.documentElement.scrollHeight || document.body.scrollHeight || 160;
-      window.parent && window.parent.postMessage({ type: 'godwit-reader-height', height: h }, '*');
-    }
-    window.addEventListener('load', reportHeight);
-    window.addEventListener('resize', reportHeight);
-    setTimeout(reportHeight, 80);
-    setTimeout(reportHeight, 350);
+    (function () {
+      var lastH = 0;
+      var rafId = 0;
+      function postHeight() {
+        rafId = 0;
+        var h = document.documentElement.scrollHeight || document.body.scrollHeight || 160;
+        if (Math.abs(h - lastH) > 2) {
+          lastH = h;
+          window.parent && window.parent.postMessage({ type: 'godwit-reader-height', height: h }, '*');
+        }
+      }
+      function scheduleHeight() {
+        if (rafId) return;
+        if (typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(postHeight);
+        } else {
+          postHeight();
+        }
+      }
+      window.addEventListener('load', scheduleHeight);
+      window.addEventListener('resize', scheduleHeight);
+      if (typeof ResizeObserver === 'function') {
+        var root = document.getElementById('godwit-mail-root');
+        if (root) {
+          new ResizeObserver(scheduleHeight).observe(root);
+        }
+      }
+      setTimeout(scheduleHeight, 80);
+      setTimeout(scheduleHeight, 350);
+    })();
   </script>
 </body>
 </html>`;

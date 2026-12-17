@@ -162,9 +162,13 @@ type Service struct {
 
 	workersMu   sync.Mutex
 	workers     map[int64]*worker
+	syncSem     chan struct{} // bounds concurrent background syncNow calls across accounts
 	closed      bool
 	inboxRounds atomic.Bool                   // background rounds cover the inbox only; the window's state (SetInboxOnly)
 	timeZone    atomic.Pointer[time.Location] // the UI's current IANA time zone (SetTimeZone); nil is time.Local
+
+	tagCacheMu sync.Mutex
+	tagCache   *builtinTagCache // bounded LRU cache for PluginTags built-in extraction
 
 	uiMu       sync.Mutex              // connected RoleUI sessions and in-process UI state
 	uiSessions map[*uiSession]struct{} // live RoleUI connections (WithUISession)
@@ -336,7 +340,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		return nil, err
 	}
 	s := &Service{db: db, bus: events.New(), dataDir: opts.DataDir, opts: opts, installID: install, streamsEnd: make(chan struct{}),
-		clock: testClock, hookClock: testHookClock, pluginClock: testPluginClock, labelWake: make(chan struct{}, 1), summaryWake: make(chan struct{}, 1), securityWake: make(chan struct{}, 1), reclaimWake: make(chan struct{}, 1), abWake: make(chan struct{}, 1)}
+		syncSem: make(chan struct{}, maxConcurrentSyncs),
+		clock:   testClock, hookClock: testHookClock, pluginClock: testPluginClock, labelWake: make(chan struct{}, 1), summaryWake: make(chan struct{}, 1), securityWake: make(chan struct{}, 1), reclaimWake: make(chan struct{}, 1), abWake: make(chan struct{}, 1)}
 	perftrace.Mark("core.install_id")
 	s.extWake = make(chan struct{}, 1)
 	s.journal = newServiceJournal()
@@ -500,9 +505,11 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		s.Close()
 		return nil, err
 	}
+	workerIdx := 0
 	for _, a := range accs {
 		if a.Kind != KindLocalArchive {
-			s.startWorker(a.ID)
+			s.startWorkerWithDelay(a.ID, initialWorkerDelay(workerIdx))
+			workerIdx++
 		}
 	}
 	perftrace.Mark("core.start_workers")
@@ -856,6 +863,14 @@ var quietRound = 3 * time.Second
 // SyncFinished or SyncFailed, which come after any SyncStarted. A cancelled
 // sync is a shutdown, not a failure.
 func (s *Service) syncNow(ctx context.Context, accountID int64, explicit bool, only []backend.FolderRef) error {
+	if !explicit && s.syncSem != nil {
+		select {
+		case s.syncSem <- struct{}{}:
+			defer func() { <-s.syncSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	unlock, err := s.lockAccount(ctx, accountID)
 	if err != nil {
 		return err

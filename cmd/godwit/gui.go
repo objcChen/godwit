@@ -446,22 +446,48 @@ func gui(ctx context.Context, dataDir, open string) int {
 					opts.Content = bench.view(a)
 					win = mygo.NewWindow(opts)
 					plat.win, plat.makeBody = win, plat.newReaderShell
-					// The Wit page is registered before it loads (loadAfterSetup):
-					// its first call finds its role.
-					if v, err := win.NewWebView(pageViewOptions(runtime.GOOS)); err != nil {
-						log.Printf("the Wit page: %v", err) // the Ask page shows no content
-					} else if err := loadAfterSetup(func() {
-						lockPage(v.Page())
-						roles.Register(v.Page(), "wit")
-					}, func() error { return v.Page().LoadURL(witURL(opts.Vibrancy != mygo.VibrancyNone)) }, func() {
+					// Lazy Wit WebView: do not spawn WebKit.WebContent/GPU/Networking at
+					// launch until the user actually navigates to PageWit or asks Wit.
+					var bindLazyWit func()
+					ensureWit := func() {
+						if witView != nil {
+							return
+						}
+						if v, err := win.NewWebView(pageViewOptions(runtime.GOOS)); err != nil {
+							log.Printf("the Wit page: %v", err) // the Ask page shows no content
+						} else if err := loadAfterSetup(func() {
+							lockPage(v.Page())
+							roles.Register(v.Page(), "wit")
+						}, func() error { return v.Page().LoadURL(witURL(opts.Vibrancy != mygo.VibrancyNone)) }, func() {
+							roles.Unregister(v.Page())
+							v.Destroy()
+						}); err != nil {
+							log.Printf("the Wit page: %v", err)
+						} else {
+							witView, witOrigin = v, a.WitOrigin
+							a.SetWitPage(v, wit.SetConversation, wit.SetCreated)
+						}
+					}
+					bindLazyWit = func() {
+						a.SetWitPage(nil, func(conv int64) int64 {
+							ensureWit()
+							return wit.SetConversation(conv)
+						}, wit.SetCreated)
+					}
+					bindLazyWit()
+					a.SetWitAsk(func(query string, quoted ...core.MessageSummary) {
+						ensureWit()
+						wit.Handoff(query, quoted...)
+					})
+					dropWitView := func() {
+						if witView == nil || a.Busy() {
+							return
+						}
+						v := witView
+						witView, witOrigin = nil, nil
+						bindLazyWit()
 						roles.Unregister(v.Page())
 						v.Destroy()
-					}); err != nil {
-						log.Printf("the Wit page: %v", err)
-					} else {
-						witView, witOrigin = v, a.WitOrigin
-						a.SetWitPage(v, wit.SetConversation, wit.SetCreated)
-						a.SetWitAsk(wit.Handoff)
 					}
 					mc = &mainClose{
 						action: func(expired bool) closeAction {
@@ -491,6 +517,7 @@ func gui(ctx context.Context, dataDir, open string) int {
 							a.SetOffScreen(away)
 							if away {
 								plat.dropIdleBody()
+								dropWitView()
 							}
 						},
 						after: func(d time.Duration, f func()) func() bool {

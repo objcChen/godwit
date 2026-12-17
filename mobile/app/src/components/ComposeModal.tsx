@@ -193,7 +193,9 @@ export const ComposeModal: React.FC = () => {
   // Autosave draft after edits
   useEffect(() => {
     if (!draft) return;
+    let cancelled = false;
     const timer = setTimeout(async () => {
+      if (cancelled) return;
       setSavingStatus('saving');
       try {
         const saved = await rpc.saveDraft({
@@ -206,13 +208,20 @@ export const ComposeModal: React.FC = () => {
           Subject: subject,
           HTML: html,
         });
-        setDraft(saved);
-        setSavingStatus('saved');
+        if (!cancelled) {
+          setDraft(saved);
+          setSavingStatus('saved');
+        }
       } catch {
-        setSavingStatus('idle');
+        if (!cancelled) {
+          setSavingStatus('idle');
+        }
       }
     }, 900);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [to, cc, bcc, subject, html, accountId, identityId]);
 
   if (!composeRequest) return null;

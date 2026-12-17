@@ -24,6 +24,9 @@ int gw_sqlite_open(const char *path, int read_only, int busy_ms, gw_sqlite_conn 
 int gw_sqlite_close(gw_sqlite_conn *c, int *out_ext_code, const char **out_msg);
 void gw_sqlite_interrupt(gw_sqlite_conn *c);
 int gw_sqlite_autocommit(gw_sqlite_conn *c);
+int gw_sqlite_release_memory(gw_sqlite_conn *c);
+int gw_sqlite_release_global_memory(int bytes);
+int gw_sqlite_checkpoint_passive(gw_sqlite_conn *c);
 
 int gw_sqlite_control(gw_sqlite_conn *c, const char *sql, int sql_len, int *out_ext_code, const char **out_msg);
 int gw_sqlite_prepare(gw_sqlite_conn *c, const char *sql, int sql_len, gw_sqlite_stmt **out_stmt, int *out_ext_code, const char **out_msg, int *out_go_err);

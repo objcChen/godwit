@@ -425,7 +425,11 @@ func TestBaseURLNormalizedOnBlur(t *testing.T) {
 	h.click("名称")
 	h.until("normalized", func() bool { return m.form.baseURL == "https://api.example.com/v1" })
 	h.see("https://api.example.com/v1/chat/completions")
-	h.fill("地址", "http://example.com/v1")
+	h.fill("地址", "http://example.com/v1/chat/completions/")
+	h.click("名称")
+	h.until("http normalized", func() bool { return m.form.baseURL == "http://example.com/v1" })
+	h.see("http://example.com/v1/chat/completions")
+	h.fill("地址", "ftp://example.com/v1")
 	h.click("名称")
 	h.see("地址必须使用 https（只有本机地址可以用 http）")
 }

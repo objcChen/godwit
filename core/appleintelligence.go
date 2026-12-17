@@ -568,14 +568,16 @@ type DefaultAppleIntelligence struct {
 	ver        string
 	helperPath string
 
-	mu      sync.Mutex
-	checked time.Time // when avail was last probed
-	avail   bool
+	mu         sync.Mutex
+	probeMu    sync.Mutex // serializes subprocess probes without blocking cached readers
+	checked    time.Time  // when avail was last probed
+	avail      bool
+	refreshing bool
 }
 
 // appleIntelligenceRecheck is how long an availability probe holds: the
 // system model may finish downloading, or the user turn it on or off.
-var appleIntelligenceRecheck = time.Minute
+var appleIntelligenceRecheck = 15 * time.Minute
 
 // NewDefaultAppleIntelligence runs the helper at helperPath; version names
 // what may change its outputs (the OS build, the app that ships the helper).
@@ -588,14 +590,48 @@ func (d *DefaultAppleIntelligence) Version() string {
 }
 
 // Available reports whether Apple Intelligence is available on this Mac.
+// The first call (or calls when appleIntelligenceRecheck <= 0) probes
+// synchronously; subsequent refreshes run asynchronously so hot RPC paths
+// never stall on a subprocess fork+exec.
 func (d *DefaultAppleIntelligence) Available() bool {
+	recheck := appleIntelligenceRecheck
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.checked.IsZero() && time.Since(d.checked) < appleIntelligenceRecheck {
-		return d.avail
+	if !d.checked.IsZero() && recheck > 0 {
+		avail := d.avail
+		if time.Since(d.checked) >= recheck && !d.refreshing {
+			d.refreshing = true
+			go d.refreshAsync()
+		}
+		d.mu.Unlock()
+		return avail
 	}
-	d.avail, d.checked = d.probe(), time.Now()
-	return d.avail
+	d.mu.Unlock()
+
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
+	if recheck > 0 {
+		d.mu.Lock()
+		if !d.checked.IsZero() && time.Since(d.checked) < recheck {
+			avail := d.avail
+			d.mu.Unlock()
+			return avail
+		}
+		d.mu.Unlock()
+	}
+	avail := d.probe()
+	d.mu.Lock()
+	d.avail, d.checked = avail, time.Now()
+	d.mu.Unlock()
+	return avail
+}
+
+func (d *DefaultAppleIntelligence) refreshAsync() {
+	d.probeMu.Lock()
+	avail := d.probe()
+	d.probeMu.Unlock()
+	d.mu.Lock()
+	d.avail, d.checked, d.refreshing = avail, time.Now(), false
+	d.mu.Unlock()
 }
 
 // probe asks the helper whether the system model is ready.

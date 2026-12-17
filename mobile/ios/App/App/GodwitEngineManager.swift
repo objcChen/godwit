@@ -19,6 +19,7 @@ public final class GodwitEngineManager {
     private var boundPort: Int = 0
     private var bearerToken: String = ""
     private var backgroundTaskRegistered = false
+    private var isForeground = true
 
     public let keychainBridge = GodwitKeychainBridge()
     public let notifierBridge = GodwitNotifierBridge()
@@ -95,6 +96,7 @@ public final class GodwitEngineManager {
         self.engine = newEngine
         self.boundPort = port
         self.bearerToken = token
+        newEngine.setForeground(isForeground)
 
         return ConnectionSnapshot(
             port: port,
@@ -110,7 +112,46 @@ public final class GodwitEngineManager {
         boundPort = 0
         lock.unlock()
 
+        activeEngine?.cancelSync()
         try? activeEngine?.stop()
+    }
+
+    public func onEnterForeground() {
+        lock.lock()
+        isForeground = true
+        let existing = engine
+        lock.unlock()
+
+        if let existing = existing {
+            existing.setForeground(true)
+        } else {
+            _ = try? ensureStarted()
+        }
+    }
+
+    public func onEnterBackground() {
+        lock.lock()
+        isForeground = false
+        let activeEngine = engine
+        lock.unlock()
+
+        activeEngine?.setForeground(false)
+    }
+
+    public func trimMemory() {
+        lock.lock()
+        let activeEngine = engine
+        lock.unlock()
+
+        activeEngine?.trimMemory()
+    }
+
+    public func cancelSync() {
+        lock.lock()
+        let activeEngine = engine
+        lock.unlock()
+
+        activeEngine?.cancelSync()
     }
 
     public func handleOAuthCallback(_ rawURL: String) throws {
@@ -129,6 +170,10 @@ public final class GodwitEngineManager {
     }
 
     public func syncNow() throws -> [String: Any] {
+        return try syncNowBounded(timeoutSeconds: 90)
+    }
+
+    public func syncNowBounded(timeoutSeconds: Int) throws -> [String: Any] {
         _ = try ensureStarted()
         lock.lock()
         let activeEngine = engine
@@ -142,7 +187,7 @@ public final class GodwitEngineManager {
         }
 
         var error: NSError?
-        let jsonString = activeEngine.syncNow(&error)
+        let jsonString = activeEngine.syncNowBounded(timeoutSeconds, error: &error)
         if let error = error {
             throw error
         }
@@ -223,22 +268,64 @@ public final class GodwitEngineManager {
     private func handleBackgroundRefresh(task: BGAppRefreshTask) {
         scheduleNextBackgroundRefreshIfEnabled()
 
+        let stateLock = NSLock()
         var expired = false
-        task.expirationHandler = {
+        var completed = false
+
+        let finish: (Bool) -> Void = { success in
+            stateLock.lock()
+            let shouldComplete = !completed
+            completed = true
+            stateLock.unlock()
+            if shouldComplete {
+                task.setTaskCompleted(success: success)
+            }
+        }
+
+        task.expirationHandler = { [weak self] in
+            stateLock.lock()
             expired = true
+            stateLock.unlock()
+            self?.cancelSync()
+            self?.trimMemory()
+            finish(false)
         }
 
         syncQueue.async { [weak self] in
-            guard let self = self, !expired else {
-                task.setTaskCompleted(success: false)
+            guard let self = self else {
+                finish(false)
                 return
             }
+            stateLock.lock()
+            let alreadyExpired = expired
+            stateLock.unlock()
+            if alreadyExpired {
+                finish(false)
+                return
+            }
+
+            defer {
+                self.lock.lock()
+                let fg = self.isForeground
+                let activeEngine = self.engine
+                self.lock.unlock()
+                if !fg {
+                    activeEngine?.setForeground(false)
+                } else {
+                    activeEngine?.trimMemory()
+                }
+            }
+
             do {
-                _ = try self.syncNow()
-                task.setTaskCompleted(success: !expired)
+                // Keep well inside iOS BGAppRefreshTask's ~30s execution budget.
+                _ = try self.syncNowBounded(timeoutSeconds: 22)
+                stateLock.lock()
+                let didExpire = expired
+                stateLock.unlock()
+                finish(!didExpire)
             } catch {
                 NSLog("[GodwitEngineManager] Background sync failed: %@", error.localizedDescription)
-                task.setTaskCompleted(success: false)
+                finish(false)
             }
         }
     }

@@ -18,16 +18,50 @@ var (
 	// called outside one. UI thread only.
 	win *ui.Context
 	rev = ui.NewSignal(uint64(0))
-	// shape is the revision Page follows: every Bump but Typed's.
+	// shape is the revision Page follows: every Bump but Typed's or SoftBump's.
 	shape = ui.NewSignal(uint64(0))
 	typed bool
-	// typings counts Typed calls: a posted function that Typed has had its
-	// Bump (Post).
-	typings uint64
+	soft  bool
+	// typings, softBumps, and skips count calls inside a Post callback so Post
+	// does not fire a redundant full Bump afterwards.
+	typings   uint64
+	softBumps uint64
+	skips     uint64
+	// suspended defers Bump while the main window is off-screen (hidden to the
+	// menu bar or minimized), coalescing all background changes into one Bump
+	// when the window returns. UI thread only.
+	suspended    bool
+	pendingBump  bool
+	pendingShape bool
 )
 
 // Rev reads the revision: a binding that calls it runs again after Bump.
 func Rev() uint64 { return rev.Get() }
+
+// Shape reads the structural revision (live.Page). Primarily for tests.
+func Shape() uint64 { return shape.Get() }
+
+// SetSuspended suspends or resumes Bump while the window is off-screen.
+// Resuming flushes a single Bump (or SoftBump if only soft updates occurred)
+// when state changed while suspended. UI thread only.
+func SetSuspended(on bool) {
+	if suspended == on {
+		return
+	}
+	suspended = on
+	if !on && pendingBump {
+		needShape := pendingShape
+		pendingBump, pendingShape = false, false
+		if needShape {
+			Bump()
+		} else {
+			SoftBump()
+		}
+	}
+}
+
+// Suspended reports whether Bump is currently deferred (window off-screen).
+func Suspended() bool { return suspended }
 
 // Bump tells the bindings that state changed. Call it where state changes:
 // in handlers and in functions posted to the UI thread, never in a binding.
@@ -36,11 +70,20 @@ func Bump() {
 	if preparing {
 		return // a Prepare function changed state: its Bump is this one
 	}
+	if suspended {
+		pendingBump = true
+		if !typed && !soft {
+			pendingShape = true
+		}
+		return
+	}
 	if win != nil && !inWindow() {
 		// Called outside the window's handlers (a test's own code): the
 		// bindings run again in it, where they read its theme.
 		if typed {
 			win.Post(Typed)
+		} else if soft {
+			win.Post(SoftBump)
 		} else {
 			win.Post(Bump)
 		}
@@ -52,7 +95,7 @@ func Bump() {
 	}
 	preparing = false
 	rev.Set(rev.Peek() + 1)
-	if !typed {
+	if !typed && !soft {
 		shape.Set(shape.Peek() + 1)
 	}
 }
@@ -64,6 +107,22 @@ func Typed() {
 	typed = true
 	defer func() { typed = false }()
 	Bump()
+}
+
+// SoftBump updates reactive bindings (F, Show, On, Style) without incrementing
+// shape, so live.Page subtrees are not torn down and rebuilt. Intended for
+// status ticks and sync-progress updates whose consumers bind via live.On/F.
+func SoftBump() {
+	softBumps++
+	soft = true
+	defer func() { soft = false }()
+	Bump()
+}
+
+// SkipBump tells an enclosing Post callback that nothing visible changed,
+// avoiding an unnecessary Bump and redraw.
+func SkipBump() {
+	skips++
 }
 
 // Page makes fn's elements, and makes them anew after every Bump but
@@ -93,10 +152,14 @@ func PageOn[K comparable](key func() K, fn func(K)) {
 // madeIn notes c as the window bindings are made in, until what is made
 // goes: a window gone holds nothing past it.
 func madeIn(c *ui.Context) {
+	if win != c {
+		suspended, pendingBump, pendingShape = false, false, false
+	}
 	win = c
 	ui.OnCleanup(func() {
 		if win == c {
 			win = nil
+			suspended, pendingBump, pendingShape = false, false, false
 		}
 	})
 }
@@ -267,14 +330,14 @@ func Sync() {
 }
 
 // Post is post, the UI thread's queue, with a Bump after each function,
-// unless it Typed: text streaming in reaches the bindings without a Page
-// made anew per piece.
+// unless it Typed, SoftBumped, or called SkipBump: text streaming in and
+// background status ticks reach the bindings without a Page made anew per piece.
 func Post(post func(func())) func(func()) {
 	return func(fn func()) {
 		post(func() {
-			n := typings
+			n, s, k := typings, softBumps, skips
 			fn()
-			if typings == n {
+			if typings == n && softBumps == s && skips == k {
 				Bump()
 			}
 		})

@@ -40,7 +40,17 @@ export const WitView: React.FC = () => {
   const [activeRunId, setActiveRunId] = useState<number>(0);
 
   const cancelStreamRef = useRef<(() => void) | null>(null);
+  const streamBufRef = useRef('');
+  const streamFlushRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+
+  const clearStreamFlush = () => {
+    if (streamFlushRef.current !== null) {
+      clearTimeout(streamFlushRef.current);
+      streamFlushRef.current = null;
+    }
+    streamBufRef.current = '';
+  };
 
   const loadConversations = async () => {
     try {
@@ -60,14 +70,16 @@ export const WitView: React.FC = () => {
     void loadConversations();
     return () => {
       cancelStreamRef.current?.();
+      clearStreamFlush();
     };
   }, []);
 
   useEffect(() => {
     if (typeof endRef.current?.scrollIntoView === 'function') {
-      endRef.current.scrollIntoView({ behavior: 'smooth' });
+      // Avoid 60fps smooth-scroll animations during live token streaming.
+      endRef.current.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
     }
-  }, [activeConv?.Turns?.length, streamingText, streamingApprovals.length]);
+  }, [activeConv?.Turns?.length, streamingText, streamingApprovals.length, streaming]);
 
   const startNewChat = async () => {
     const conv = await rpc.newConversation('ask', 0);
@@ -107,12 +119,24 @@ export const WitView: React.FC = () => {
     setStreamingApprovals([]);
 
     const quoted = witQuotedMessageId ? [witQuotedMessageId] : [];
+    clearStreamFlush();
+
+    const flushTokens = () => {
+      streamFlushRef.current = null;
+      const chunk = streamBufRef.current;
+      if (!chunk) return;
+      streamBufRef.current = '';
+      setStreamingText((prev) => prev + chunk);
+    };
 
     cancelStreamRef.current = rpc.askWit(conv.ID, text, quoted, {
       onMessage: (ev) => {
         if (ev.RunID) setActiveRunId(ev.RunID);
         if (ev.Kind === 'text' && ev.Text) {
-          setStreamingText((prev) => prev + ev.Text);
+          streamBufRef.current += ev.Text;
+          if (streamFlushRef.current === null) {
+            streamFlushRef.current = setTimeout(flushTokens, 32);
+          }
         }
         if (ev.Approvals && ev.Approvals.length > 0) {
           setStreamingApprovals(ev.Approvals);
@@ -122,10 +146,12 @@ export const WitView: React.FC = () => {
         }
       },
       onError: (err) => {
+        flushTokens();
         showToast(err.message, 'error');
         setStreaming(false);
       },
       onEnd: async () => {
+        flushTokens();
         setStreaming(false);
         setActiveRunId(0);
         clearWitQuotedMessage();

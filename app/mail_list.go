@@ -207,10 +207,11 @@ type mailPage struct {
 	rowsDue     bool // a refresh whose counts wait: a view's rows are read without the views
 	missed      bool // a refresh came while another page showed: the next switch here reads everything
 
-	exec       func(ctx context.Context, op string, ids []int64, from, folder int64) (core.ArchiveUndo, error) // write; tests wrap it
-	fetched    func()                                                                                          // tests: runs off the UI thread once a reload has read the list
-	avatars    map[string]*listAvatar                                                                          // cached sender avatars for list rows, by normalized address
-	avatarsVer uint64                                                                                          // matches a.avatarPolicySavedVer
+	exec        func(ctx context.Context, op string, ids []int64, from, folder int64) (core.ArchiveUndo, error) // write; tests wrap it
+	fetched     func()                                                                                          // tests: runs off the UI thread once a reload has read the list
+	avatars     map[string]*listAvatar                                                                          // cached sender avatars for list rows, by normalized address
+	avatarOrder []string                                                                                        // LRU order for avatars
+	avatarsVer  uint64                                                                                          // matches a.avatarPolicySavedVer
 	// avatarWant are the addresses the rows drawn asked for since the last
 	// ContactAvatars call: one call after the frame reads them all.
 	avatarWant []string
@@ -2471,6 +2472,8 @@ func (p *mailPage) star(it mailItem, toggle func()) {
 // books change so visible rows re-read under the new rules.
 func (p *mailPage) forgetListAvatars() {
 	p.avatars = nil
+	p.avatarOrder = nil
+	p.avatarWant = nil
 }
 
 func (p *mailPage) inJunkRow(it mailItem) bool {
@@ -2521,19 +2524,20 @@ func (p *mailPage) addrAvatar(raw string, msgID int64) ui.ImageSource {
 		return nil
 	}
 	if p.avatarsVer != a.avatarPolicySavedVer {
-		p.avatars, p.avatarsVer = nil, a.avatarPolicySavedVer
+		p.avatars, p.avatarOrder, p.avatarsVer = nil, nil, a.avatarPolicySavedVer
 	}
 	if a.avatarPolicyVer != a.avatarPolicySavedVer {
 		return nil // as the reader and contacts, hold fetches while a local policy change is unsaved
 	}
 	if av := p.avatars[addr]; av != nil {
+		lruTouch(&p.avatarOrder, addr)
 		return av.img
 	}
 	if p.avatars == nil {
 		p.avatars = map[string]*listAvatar{}
 	}
 	av := &listAvatar{}
-	p.avatars[addr] = av
+	lruPut(p.avatars, &p.avatarOrder, maxAvatarCache, addr, av)
 	if msgID == 0 {
 		// Asked once the frame is drawn, with the other rows' senders.
 		if len(p.avatarWant) == 0 {

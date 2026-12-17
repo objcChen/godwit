@@ -773,12 +773,22 @@ func (r *reader) pausePaint() {
 	}
 }
 
-// closeViews closes every page (the App closing).
+// closeViews closes every page (the App closing or window hidden off-screen).
 func (r *reader) closeViews() {
 	r.forgetAvatars(true)
 	r.dropPrev()
 	for _, b := range r.bodies {
 		b.closeView(false)
+	}
+}
+
+// reopenViews recreates body WebViews for expanded, already-loaded messages
+// after the window returns from off-screen.
+func (r *reader) reopenViews() {
+	for id, b := range r.bodies {
+		if b.ready && b.err == nil && r.open[id] && b.view == nil {
+			r.openView(id, &b.msg)
+		}
 	}
 }
 
@@ -2972,12 +2982,13 @@ func (a *App) typeIcon(ext string) ui.ImageSource {
 		return nil
 	}
 	if img, ok := a.typeIcons[ext]; ok {
+		lruTouch(&a.typeIconsOrder, ext)
 		return img
 	}
 	if a.typeIcons == nil {
 		a.typeIcons = map[string]ui.ImageSource{}
 	}
-	a.typeIcons[ext] = nil
+	lruPut(a.typeIcons, &a.typeIconsOrder, maxTypeIcons, ext, ui.ImageSource(nil))
 	plat := a.plat
 	var img ui.ImageSource
 	a.do(func(context.Context) error {
@@ -2986,7 +2997,11 @@ func (a *App) typeIcon(ext string) ui.ImageSource {
 			img = decodeIcon("image/png", png)
 		}
 		return nil // without one the tile keeps fileKind's label
-	}, func(error) { a.typeIcons[ext] = img })
+	}, func(error) {
+		if a.typeIcons != nil {
+			lruPut(a.typeIcons, &a.typeIconsOrder, maxTypeIcons, ext, img)
+		}
+	})
 	return nil
 }
 

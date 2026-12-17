@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { mobileBridge, type ConnectionInfo } from '../lib/bridge';
 import { createTranslator, normalizeLocale, type Locale, type TranslationKey } from '../lib/i18n';
 import { rpc } from '../lib/rpc';
+import { createSseLifecycleManager } from '../lib/sseManager';
 import type {
   Account,
   Draft,
@@ -122,6 +123,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [witQuotedMessageId, setWitQuotedMessageId] = useState<number | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastIdRef = useRef(1);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  const accountsRef = useRef<Account[]>(accounts);
+  accountsRef.current = accounts;
+  const mailboxRef = useRef<ActiveMailbox>(mailbox);
+  mailboxRef.current = mailbox;
+  const nextCursorRef = useRef<string>(nextCursor);
+  nextCursorRef.current = nextCursor;
+
+  const metadataInFlightRef = useRef(false);
+  const metadataDirtyRef = useRef(false);
+  const foldersInFlightRef = useRef(false);
+  const foldersDirtyRef = useRef(false);
+  const threadsInFlightRef = useRef(false);
+  const threadsDirtyRef = useRef(false);
 
   const locale = useMemo<Locale>(() => normalizeLocale(settings?.UILanguage), [settings?.UILanguage]);
   const t = useMemo(() => createTranslator(locale), [locale]);
@@ -155,96 +171,166 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+    };
+  }, []);
+
   const showToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = toastIdRef.current++;
     setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(timer);
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 3200);
+    toastTimersRef.current.add(timer);
   }, []);
 
-  const refreshMetadata = useCallback(async () => {
+  const refreshFoldersOnly = useCallback(async () => {
+    if (foldersInFlightRef.current) {
+      foldersDirtyRef.current = true;
+      return;
+    }
+    foldersInFlightRef.current = true;
     try {
-      const [accs, lbls, views, st, drfts, obx] = await Promise.all([
-        rpc.listAccounts(),
-        rpc.listLabels(),
-        rpc.savedViews(),
-        rpc.getSettings(),
-        rpc.listDrafts(0),
-        rpc.listOutbox(0),
-      ]);
-      setAccounts(accs ?? []);
-      setLabels(lbls ?? []);
-      setSavedViews(views ?? []);
-      if (st) setSettings(st);
-      setDrafts(drfts ?? []);
-      setOutbox(obx ?? []);
-
-      const folderEntries = await Promise.all(
-        (accs ?? []).map(async (acc) => {
-          const fs = await rpc.listFolders(acc.ID);
-          return [acc.ID, fs ?? []] as const;
-        }),
-      );
-      const map: Record<number, Folder[]> = {};
-      for (const [accId, fs] of folderEntries) {
-        map[accId] = fs;
-      }
-      setFoldersByAccount(map);
-      setEngineError(null);
-    } catch (err) {
-      setEngineError(err instanceof Error ? err.message : String(err));
+      do {
+        foldersDirtyRef.current = false;
+        const accs = accountsRef.current;
+        if (accs.length === 0) break;
+        const folderEntries = await Promise.all(
+          accs.map(async (acc) => {
+            const fs = await rpc.listFolders(acc.ID);
+            return [acc.ID, fs ?? []] as const;
+          }),
+        );
+        const map: Record<number, Folder[]> = {};
+        for (const [accId, fs] of folderEntries) {
+          map[accId] = fs;
+        }
+        setFoldersByAccount(map);
+      } while (foldersDirtyRef.current);
+    } catch {
+      // Non-fatal; next full metadata refresh will recover
+    } finally {
+      foldersInFlightRef.current = false;
     }
   }, []);
 
-  const refreshThreads = useCallback(
-    async (append = false) => {
-      setLoadingThreads(true);
-      try {
-        if (mailbox.kind === 'drafts') {
-          const drfts = await rpc.listDrafts(mailbox.accountId);
+  const refreshMetadata = useCallback(async () => {
+    if (metadataInFlightRef.current) {
+      metadataDirtyRef.current = true;
+      return;
+    }
+    metadataInFlightRef.current = true;
+    try {
+      do {
+        metadataDirtyRef.current = false;
+        const [accs, lbls, views, st, drfts, obx] = await Promise.all([
+          rpc.listAccounts(),
+          rpc.listLabels(),
+          rpc.savedViews(),
+          rpc.getSettings(),
+          rpc.listDrafts(0),
+          rpc.listOutbox(0),
+        ]);
+        const safeAccs = accs ?? [];
+        accountsRef.current = safeAccs;
+        setAccounts(safeAccs);
+        setLabels(lbls ?? []);
+        setSavedViews(views ?? []);
+        if (st) setSettings(st);
+        setDrafts(drfts ?? []);
+        setOutbox(obx ?? []);
+
+        const folderEntries = await Promise.all(
+          safeAccs.map(async (acc) => {
+            const fs = await rpc.listFolders(acc.ID);
+            return [acc.ID, fs ?? []] as const;
+          }),
+        );
+        const map: Record<number, Folder[]> = {};
+        for (const [accId, fs] of folderEntries) {
+          map[accId] = fs;
+        }
+        setFoldersByAccount(map);
+        setEngineError(null);
+      } while (metadataDirtyRef.current);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      metadataInFlightRef.current = false;
+    }
+  }, []);
+
+  const refreshThreads = useCallback(async (append = false) => {
+    if (!append && threadsInFlightRef.current) {
+      threadsDirtyRef.current = true;
+      return;
+    }
+    if (!append) {
+      threadsInFlightRef.current = true;
+    }
+    setLoadingThreads(true);
+    try {
+      let runAppend = append;
+      do {
+        threadsDirtyRef.current = false;
+        const activeMailbox = mailboxRef.current;
+        if (activeMailbox.kind === 'drafts') {
+          const drfts = await rpc.listDrafts(activeMailbox.accountId);
           setDrafts(drfts ?? []);
           setThreads([]);
+          nextCursorRef.current = '';
           setNextCursor('');
-          return;
+          continue;
         }
-        if (mailbox.kind === 'outbox') {
-          const items = await rpc.listOutbox(mailbox.accountId);
+        if (activeMailbox.kind === 'outbox') {
+          const items = await rpc.listOutbox(activeMailbox.accountId);
           setOutbox(items ?? []);
           setThreads([]);
+          nextCursorRef.current = '';
           setNextCursor('');
-          return;
+          continue;
         }
-        if (mailbox.kind === 'savedView') {
-          const vc = await rpc.viewContents(mailbox.viewId, 50);
+        if (activeMailbox.kind === 'savedView') {
+          const vc = await rpc.viewContents(activeMailbox.viewId, 50);
           const flattened = (vc?.Groups ?? []).flatMap((g) => g.Items ?? []);
           setThreads(flattened);
+          nextCursorRef.current = '';
           setNextCursor('');
-          return;
+          continue;
         }
 
         let view: MailView = { Unified: 'inbox' };
-        if (mailbox.kind === 'unified') {
-          view = { Unified: mailbox.unified };
-        } else if (mailbox.kind === 'folder') {
-          view = { FolderID: mailbox.folderId };
-        } else if (mailbox.kind === 'label') {
-          view = { LabelID: mailbox.labelId };
+        if (activeMailbox.kind === 'unified') {
+          view = { Unified: activeMailbox.unified };
+        } else if (activeMailbox.kind === 'folder') {
+          view = { FolderID: activeMailbox.folderId };
+        } else if (activeMailbox.kind === 'label') {
+          view = { LabelID: activeMailbox.labelId };
         }
 
-        const page = await rpc.listThreads(view, append ? nextCursor : '', 40);
+        const page = await rpc.listThreads(view, runAppend ? nextCursorRef.current : '', 40);
         const items = page?.Items ?? [];
-        setThreads((prev) => (append ? [...prev, ...items] : items));
-        setNextCursor(page?.NextCursor ?? '');
+        const cursor = page?.NextCursor ?? '';
+        nextCursorRef.current = cursor;
+        setThreads((prev) => (runAppend ? [...prev, ...items] : items));
+        setNextCursor(cursor);
         setEngineError(null);
-      } catch (err) {
-        setEngineError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLoadingThreads(false);
+        runAppend = false;
+      } while (!append && threadsDirtyRef.current);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!append) {
+        threadsInFlightRef.current = false;
       }
-    },
-    [mailbox, nextCursor],
-  );
+      setLoadingThreads(false);
+    }
+  }, []);
 
   const bootEngine = useCallback(async () => {
     try {
@@ -267,31 +353,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (!connection) return;
     void refreshThreads(false);
-  }, [connection, mailbox]);
+  }, [connection, mailbox, refreshThreads]);
 
-  // Subscribe to live backend SSE events
+  // Subscribe to live backend SSE events with coalescing, exponential backoff,
+  // and visibility/offline pause-resume. Never tears down on mailbox/cursor changes.
   useEffect(() => {
     if (!connection) return;
-    const stop = rpc.subscribeEvents({
-      onMessage: (ev) => {
-        if (
-          ev.Type === 'message.received' ||
-          ev.Type === 'flags.changed' ||
-          ev.Type === 'folder.updated' ||
-          ev.Type === 'drafts.changed' ||
-          ev.Type === 'outbox.changed' ||
-          ev.Type === 'accounts.changed'
-        ) {
+    return createSseLifecycleManager({
+      subscribe: (handlers) => rpc.subscribeEvents(handlers),
+      onRefresh: (scope) => {
+        if (scope.metadata) {
           void refreshMetadata();
+        } else if (scope.folders) {
+          void refreshFoldersOnly();
+        }
+        if (scope.threads) {
           void refreshThreads(false);
         }
       },
-      onError: () => {
-        // Non-fatal: event stream can reconnect on next sync/retry
+      onResumeFromHidden: () => {
+        void (async () => {
+          if (connection.mode === 'native') {
+            try {
+              mobileBridge.resetCache();
+              const fresh = await mobileBridge.getConnectionInfo();
+              rpc.setConnection(fresh);
+              if (fresh.port !== connection.port || fresh.token !== connection.token) {
+                setConnection(fresh);
+                return;
+              }
+            } catch {
+              // keep existing connection
+            }
+          }
+          await Promise.all([refreshFoldersOnly(), refreshThreads(false)]);
+        })();
       },
     });
-    return stop;
-  }, [connection, refreshMetadata, refreshThreads]);
+  }, [connection, refreshFoldersOnly, refreshMetadata, refreshThreads]);
 
   const updateSettings = useCallback(
     async (patch: Partial<Settings>) => {
@@ -335,46 +434,87 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveTab('wit');
   }, []);
 
-  const value: AppContextValue = {
-    connection,
-    online,
-    engineError,
-    retryConnection: bootEngine,
-    locale,
-    t,
-    darkMode,
-    settings,
-    updateSettings,
-    activeTab,
-    setActiveTab,
-    drawerOpen,
-    setDrawerOpen,
-    accounts,
-    foldersByAccount,
-    labels,
-    savedViews,
-    drafts,
-    outbox,
-    refreshMetadata,
-    mailbox,
-    selectMailbox,
-    threads,
-    nextCursor,
-    loadingThreads,
-    syncing,
-    refreshThreads,
-    triggerSync,
-    activeThreadId,
-    openThread: setActiveThreadId,
-    composeRequest,
-    openCompose: setComposeRequest,
-    closeCompose: () => setComposeRequest(null),
-    witQuotedMessageId,
-    askWitAboutMessage,
-    clearWitQuotedMessage: () => setWitQuotedMessageId(null),
-    toasts,
-    showToast,
-  };
+  const closeCompose = useCallback(() => setComposeRequest(null), []);
+  const clearWitQuotedMessage = useCallback(() => setWitQuotedMessageId(null), []);
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      connection,
+      online,
+      engineError,
+      retryConnection: bootEngine,
+      locale,
+      t,
+      darkMode,
+      settings,
+      updateSettings,
+      activeTab,
+      setActiveTab,
+      drawerOpen,
+      setDrawerOpen,
+      accounts,
+      foldersByAccount,
+      labels,
+      savedViews,
+      drafts,
+      outbox,
+      refreshMetadata,
+      mailbox,
+      selectMailbox,
+      threads,
+      nextCursor,
+      loadingThreads,
+      syncing,
+      refreshThreads,
+      triggerSync,
+      activeThreadId,
+      openThread: setActiveThreadId,
+      composeRequest,
+      openCompose: setComposeRequest,
+      closeCompose,
+      witQuotedMessageId,
+      askWitAboutMessage,
+      clearWitQuotedMessage,
+      toasts,
+      showToast,
+    }),
+    [
+      connection,
+      online,
+      engineError,
+      bootEngine,
+      locale,
+      t,
+      darkMode,
+      settings,
+      updateSettings,
+      activeTab,
+      drawerOpen,
+      accounts,
+      foldersByAccount,
+      labels,
+      savedViews,
+      drafts,
+      outbox,
+      refreshMetadata,
+      mailbox,
+      selectMailbox,
+      threads,
+      nextCursor,
+      loadingThreads,
+      syncing,
+      refreshThreads,
+      triggerSync,
+      activeThreadId,
+      composeRequest,
+      closeCompose,
+      witQuotedMessageId,
+      askWitAboutMessage,
+      clearWitQuotedMessage,
+      toasts,
+      showToast,
+    ],
+  );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 };

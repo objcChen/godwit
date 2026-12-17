@@ -137,3 +137,8 @@
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
+
+.mail-row-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+}

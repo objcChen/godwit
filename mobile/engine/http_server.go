@@ -27,10 +27,51 @@ import (
 )
 
 const (
-	maxRPCBodyBytes    = 16 << 20 // 16 MiB
-	maxScanBufferBytes = 32 << 20 // 32 MiB
-	sseKeepAliveEvery  = 20 * time.Second
+	maxRPCBodyBytes       = 16 << 20 // 16 MiB
+	maxScanBufferBytes    = 32 << 20 // 32 MiB
+	initialScanBufferSize = 64 << 10 // 64 KiB
+	maxPooledScanBufCap   = 256 << 10
+	sseKeepAliveEvery     = 30 * time.Second
 )
+
+var scannerBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, initialScanBufferSize)
+		return &buf
+	},
+}
+
+func acquireScannerBuf() *[]byte {
+	bp := scannerBufPool.Get().(*[]byte)
+	*bp = (*bp)[:0]
+	return bp
+}
+
+func releaseScannerBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledScanBufCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	scannerBufPool.Put(bp)
+}
+
+func pruneStaleUploads(cacheDir string, maxAge time.Duration) {
+	uploadsDir := filepath.Join(cacheDir, "uploads")
+	entries, err := os.ReadDir(uploadsDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(uploadsDir, entry.Name()))
+		}
+	}
+}
 
 type httpServer struct {
 	engine     *Engine
@@ -305,7 +346,7 @@ func (h *httpServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	clientConn, serverConn := net.Pipe()
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		_ = rpc.ServeConn(callCtx, serverConn, h.dispatcher, h.connOptions())
@@ -313,12 +354,14 @@ func (h *httpServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	writeErrCh := make(chan error, 1)
 	go func() {
+		defer wg.Done()
 		_, werr := clientConn.Write(wireReq)
 		writeErrCh <- werr
 	}()
 
+	bufPtr := acquireScannerBuf()
 	sc := bufio.NewScanner(clientConn)
-	sc.Buffer(make([]byte, 0, 64<<10), maxScanBufferBytes)
+	sc.Buffer(*bufPtr, maxScanBufferBytes)
 	var respLine []byte
 	var scanErr error
 	if sc.Scan() {
@@ -326,8 +369,10 @@ func (h *httpServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 	} else {
 		scanErr = sc.Err()
 	}
+	releaseScannerBuf(bufPtr)
 
 	_ = clientConn.Close()
+	_ = serverConn.Close()
 	cancel()
 	wg.Wait()
 	werr := <-writeErrCh
@@ -458,18 +503,20 @@ func (h *httpServer) handleRPCStream(w http.ResponseWriter, r *http.Request) {
 
 	clientConn, serverConn := net.Pipe()
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		_ = rpc.ServeConn(callCtx, serverConn, h.dispatcher, h.connOptions())
 	}()
 	defer func() {
-		_ = clientConn.Close()
 		cancel()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 		wg.Wait()
 	}()
 
 	go func() {
+		defer wg.Done()
 		_, _ = clientConn.Write(wireReq)
 	}()
 
@@ -480,9 +527,12 @@ func (h *httpServer) handleRPCStream(w http.ResponseWriter, r *http.Request) {
 	}
 	lines := make(chan lineItem, 16)
 	go func() {
+		defer wg.Done()
 		defer close(lines)
+		bufPtr := acquireScannerBuf()
+		defer releaseScannerBuf(bufPtr)
 		sc := bufio.NewScanner(clientConn)
-		sc.Buffer(make([]byte, 0, 64<<10), maxScanBufferBytes)
+		sc.Buffer(*bufPtr, maxScanBufferBytes)
 		for sc.Scan() {
 			cp := append([]byte(nil), sc.Bytes()...)
 			select {

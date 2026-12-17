@@ -26,10 +26,11 @@ import (
 // the same idempotency key), with no upper bound.
 
 const (
-	hookBatch     = 50
-	maxHookWait   = 5 * time.Minute
-	hookPoll      = 30 * time.Second // dispatchers re-query and the janitor cleans this often
-	eventsKeepFor = 7 * 24 * time.Hour
+	hookBatch      = 50
+	maxHookWait    = 5 * time.Minute
+	hookPoll       = 30 * time.Second // dispatchers re-query this often
+	janitorMaxWait = 10 * time.Minute // idle janitor sleeps up to this when nothing is due
+	eventsKeepFor  = 7 * 24 * time.Hour
 )
 
 // hookBackoff is the wait after the nth failure in a row: 2 s, 4 s, 8 s, ... up to 5 min.
@@ -357,7 +358,9 @@ func (s *Service) notifyHooks() {
 	}
 }
 
-// startJanitor cleans events_log and ai_cache every hookPoll until Close, hook plugins or not.
+// startJanitor cleans events_log and ai_cache until Close, sleeping until the
+// next table is due (bounded by [hookPoll, janitorMaxWait]) instead of waking
+// every 30s when retention deadlines are days away.
 func (s *Service) startJanitor() {
 	ctx, end, err := s.begin(context.Background(), 0)
 	if err != nil {
@@ -366,7 +369,16 @@ func (s *Service) startJanitor() {
 	go func() {
 		defer end()
 		var j janitor
-		for s.hookWait(ctx, hookPoll, nil) {
+		for {
+			var ok bool
+			if s.hookClock != nil {
+				ok = s.hookWait(ctx, hookPoll, nil)
+			} else {
+				ok = sleepCtx(ctx, j.nextWait(time.Now()))
+			}
+			if !ok {
+				return
+			}
 			s.janitorPass(ctx, &j)
 		}
 	}()
@@ -376,6 +388,24 @@ func (s *Service) startJanitor() {
 // delete: its oldest row's time plus how long rows are kept, as every row
 // is written with the time it is written at. Zero: look now.
 type janitor struct{ events, aiCache time.Time }
+
+func (j *janitor) nextWait(now time.Time) time.Duration {
+	if j.events.IsZero() || j.aiCache.IsZero() {
+		return hookPoll
+	}
+	next := j.events
+	if j.aiCache.Before(next) {
+		next = j.aiCache
+	}
+	wait := next.Sub(now)
+	if wait < hookPoll {
+		return hookPoll
+	}
+	if wait > janitorMaxWait {
+		return janitorMaxWait
+	}
+	return wait
+}
 
 // janitorPass deletes what is past its time from each table whose time
 // has come, writing only when there is something to delete: a pass with

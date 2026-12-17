@@ -28,6 +28,41 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         GodwitEngineManager.shared.scheduleNextBackgroundRefreshIfEnabled()
+
+        // Request a brief background task window so the embedded Go engine can
+        // switch sync workers to inbox-only, run a passive WAL checkpoint, and
+        // release cached heap/SQLite pages cleanly before iOS suspends the process.
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = application.beginBackgroundTask(withName: "GodwitBackgroundFlush") {
+            GodwitEngineManager.shared.cancelSync()
+            if bgTask != .invalid {
+                application.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+
+        DispatchQueue.global(qos: .utility).async {
+            GodwitEngineManager.shared.onEnterBackground()
+            DispatchQueue.main.async {
+                if bgTask != .invalid {
+                    application.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+        }
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            GodwitEngineManager.shared.onEnterForeground()
+        }
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        URLCache.shared.removeAllCachedResponses()
+        DispatchQueue.global(qos: .utility).async {
+            GodwitEngineManager.shared.trimMemory()
+        }
     }
 
     func applicationWillTerminate(_ application: UIApplication) {

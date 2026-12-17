@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -546,5 +547,141 @@ func TestMediaUploadImageAndOAuthRelay(t *testing.T) {
 	// Reject non-loopback HTTP redirect
 	if err := eng.HandleOAuthCallback("http://evil.example:8080/callback?code=x&state=y"); err == nil {
 		t.Fatal("expected non-loopback OAuth callback URL to be rejected")
+	}
+}
+
+func TestSSEClientDisconnectNoGoroutineLeak(t *testing.T) {
+	_, baseURL, token := startTestEngine(t, newMockKeyringBridge(), nil)
+
+	// Use a dedicated Transport that we close idle connections on so client-side
+	// HTTP keep-alive goroutines don't skew server goroutine leak assertions.
+	tr := &http.Transport{DisableKeepAlives: true}
+	client := &http.Client{Transport: tr}
+
+	// Warm up one call so lazy init goroutines are already counted in baseline.
+	frame, status := callRPC(t, baseURL, token, "ListAccounts", nil)
+	if status != http.StatusOK || frame.Error != nil {
+		t.Fatalf("warmup ListAccounts failed: status=%d err=%+v", status, frame.Error)
+	}
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	const streams = 16
+	for range streams {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/rpc/stream",
+			strings.NewReader(`{"method":"Subscribe","params":[]}`))
+		if err != nil {
+			cancel()
+			t.Fatalf("new SSE request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatalf("POST /rpc/stream: %v", err)
+		}
+		sc := bufio.NewScanner(resp.Body)
+		if !sc.Scan() || sc.Text() != "event: open" {
+			cancel()
+			resp.Body.Close()
+			t.Fatalf("expected 'event: open', got %q (err=%v)", sc.Text(), sc.Err())
+		}
+		// Abruptly disconnect client
+		cancel()
+		resp.Body.Close()
+	}
+	tr.CloseIdleConnections()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines+4 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after %d SSE disconnects: baseline=%d current=%d",
+		streams, baseGoroutines, runtime.NumGoroutine())
+}
+
+func TestLifecycleForegroundBackgroundTrimSyncBoundedAndUploadPrune(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cacheDir := filepath.Join(dir, "cache")
+
+	// Stage one stale upload directory (48h old) and one fresh upload directory.
+	staleDir := filepath.Join(cacheDir, "uploads", "stale-1")
+	freshDir := filepath.Join(cacheDir, "uploads", "fresh-1")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale: %v", err)
+	}
+	if err := os.MkdirAll(freshDir, 0o700); err != nil {
+		t.Fatalf("mkdir fresh: %v", err)
+	}
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(staleDir, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes stale: %v", err)
+	}
+
+	eng := NewEngine()
+	port, err := eng.Start(dataDir, cacheDir, "lifecycle-test-token-0123456789abcdef", newMockKeyringBridge(), nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := eng.Stop(); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	}()
+	if port <= 0 {
+		t.Fatalf("invalid port: %d", port)
+	}
+
+	// Wait briefly for startup stale-upload pruning goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(staleDir); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale upload dir to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("expected fresh upload dir to remain, stat err=%v", err)
+	}
+
+	// Background -> InboxOnly enabled; Foreground -> InboxOnly disabled.
+	eng.SetForeground(false)
+	eng.mu.Lock()
+	svc := eng.svc
+	eng.mu.Unlock()
+	if !svc.InboxOnly() {
+		t.Fatal("expected svc.InboxOnly() == true after SetForeground(false)")
+	}
+	eng.SetForeground(true)
+	if svc.InboxOnly() {
+		t.Fatal("expected svc.InboxOnly() == false after SetForeground(true)")
+	}
+
+	// TrimMemory & CancelSync must be safe to call anytime.
+	eng.TrimMemory()
+	eng.CancelSync()
+
+	// SyncNowBounded with clamped small timeout succeeds cleanly.
+	summaryStr, err := eng.SyncNowBounded(15)
+	if err != nil {
+		t.Fatalf("SyncNowBounded(15): %v", err)
+	}
+	var summary syncNowSummary
+	if err := json.Unmarshal([]byte(summaryStr), &summary); err != nil {
+		t.Fatalf("unmarshal SyncNowBounded JSON: %v", err)
+	}
+	if summary.SyncedAccounts != 0 || summary.NewMessages != 0 {
+		t.Fatalf("unexpected SyncNowBounded summary: %+v", summary)
 	}
 }

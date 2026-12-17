@@ -336,8 +336,9 @@ type App struct {
 
 	mcpSend mcpSendState // godwit mcp's send request waiting for the user (mcpsend.go)
 
-	customIcons map[int64]accountImage    // by account id: its uploaded icon (accountImage)
-	typeIcons   map[string]ui.ImageSource // by extension: the file manager's icon (typeIcon)
+	customIcons    map[int64]accountImage    // by account id: its uploaded icon (accountImage)
+	typeIcons      map[string]ui.ImageSource // by extension: the file manager's icon (typeIcon)
+	typeIconsOrder []string                  // LRU order for typeIcons
 
 	downloads []*download // attachment downloads, the running one first (downloads.go)
 	// staged is each cached attachment's copy under its own name, by ID, in a
@@ -407,6 +408,7 @@ func (a *App) Start(ctx context.Context) {
 	go func() {
 		defer close(a.pumpDone)
 		defer unsub()
+		const maxEventBatch = 64
 		for {
 			select {
 			case <-a.ctx.Done():
@@ -415,7 +417,23 @@ func (a *App) Start(ctx context.Context) {
 				if !ok {
 					return
 				}
-				a.onUI(func() { a.onEvent(ev) })
+				// Drain immediately queued events into a single UI-thread
+				// delivery so multi-account sync waves coalesce into one bump
+				// instead of N separate win.Update + live.Page rebuilds.
+				batch := []events.Event{ev}
+			drain:
+				for len(batch) < maxEventBatch {
+					select {
+					case next, ok := <-ch:
+						if !ok {
+							break drain
+						}
+						batch = append(batch, next)
+					default:
+						break drain
+					}
+				}
+				a.onUI(func() { a.onEvents(batch) })
 			}
 		}
 	}()
@@ -689,6 +707,7 @@ func (a *App) MailReady() bool {
 // attachments. UI thread.
 func (a *App) Close() {
 	a.cancel() // the event pump unsubscribes as it stops
+	live.SetSuspended(false)
 	a.mail.reader.closeViews()
 	a.pages[PageSettings].(*settingsPage).closeSignature()
 	a.pages[PageSettings].(*settingsPage).closeBird()
@@ -807,12 +826,14 @@ func (a *App) ComposeWindowsChanged() {
 }
 
 // onUI posts f to the UI thread unless the App has closed by then.
+// a.post (live.Post) bumps once after f unless f calls Typed, SoftBump, or SkipBump.
 func (a *App) onUI(f func()) {
 	a.post(func() {
-		defer live.Bump()
-		if a.ctx.Err() == nil {
-			f()
+		if a.ctx.Err() != nil {
+			live.SkipBump()
+			return
 		}
+		f()
 	})
 }
 
@@ -845,6 +866,7 @@ func (a *App) refreshTasks() {
 	}, func(error) {
 		a.arrival = arrival
 		if maps.Equal(a.taskModels, got) {
+			live.SkipBump()
 			return
 		}
 		a.taskModels = got
@@ -865,9 +887,11 @@ func (a *App) query(fn func(ctx context.Context) error, done func(err error)) {
 func (a *App) here(done func(err error)) func(err error) {
 	gen := a.gen
 	return func(err error) {
-		if gen == a.gen {
-			done(err)
+		if gen != a.gen {
+			live.SkipBump()
+			return
 		}
+		done(err)
 	}
 }
 
@@ -877,9 +901,11 @@ func (a *App) after(d time.Duration, f func()) (stop func()) {
 	stopped := false // UI thread only
 	cancel := a.clock.AfterFunc(d, func() {
 		a.onUI(func() {
-			if !stopped {
-				f()
+			if stopped {
+				live.SkipBump()
+				return
 			}
+			f()
 		})
 	})
 	return func() { stopped = true; cancel() }

@@ -33,9 +33,13 @@ import java.util.concurrent.Executors
 class GodwitEnginePlugin : Plugin() {
 
     companion object {
-        private val executor = Executors.newCachedThreadPool()
+        private val executor = Executors.newFixedThreadPool(4)
         @Volatile
         private var activeInstance: WeakReference<GodwitEnginePlugin>? = null
+
+        fun isOAuthInProgress(): Boolean {
+            return activeInstance?.get()?.hasPendingOAuth() == true
+        }
 
         fun onOAuthRedirect(context: Context, intent: Intent?) {
             val data = intent?.data ?: return
@@ -59,6 +63,12 @@ class GodwitEnginePlugin : Plugin() {
     private val oauthLock = Any()
     private var pendingOAuthCall: PluginCall? = null
     private var launchedCustomTab = false
+
+    private fun hasPendingOAuth(): Boolean {
+        synchronized(oauthLock) {
+            return pendingOAuthCall != null || launchedCustomTab
+        }
+    }
 
     override fun load() {
         super.load()

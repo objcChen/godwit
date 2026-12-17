@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Archive,
   Check,
@@ -21,7 +21,107 @@ import {
 import { avatarColor, formatRelativeDate, getInitials, parseSenderName } from '../lib/format';
 import { rpc } from '../lib/rpc';
 import { useApp } from '../state/AppContext';
+import type { Locale } from '../lib/i18n';
 import type { ThreadSummary } from '../types/godwit';
+
+interface ThreadRowProps {
+  thread: ThreadSummary;
+  selected: boolean;
+  selectionMode: boolean;
+  locale: Locale;
+  starLabel: string;
+  unstarLabel: string;
+  onSelect: (threadId: number, e?: React.MouseEvent) => void;
+  onOpen: (threadId: number) => void;
+  onToggleStar: (th: ThreadSummary, e: React.MouseEvent) => void;
+}
+
+const ThreadRow = React.memo<ThreadRowProps>(
+  ({
+    thread: th,
+    selected,
+    selectionMode,
+    locale,
+    starLabel,
+    unstarLabel,
+    onSelect,
+    onOpen,
+    onToggleStar,
+  }) => {
+    const sender = parseSenderName(th.From);
+    const unread = th.Unread > 0;
+    const securityStatus = th.Security?.Status;
+
+    return (
+      <div
+        onClick={() => (selectionMode ? onSelect(th.ID) : onOpen(th.ID))}
+        className={`mail-row-cv flex cursor-pointer items-start gap-3 px-4 py-3.5 transition ${
+          selected ? 'bg-brand/10' : 'hover:bg-muted/50 active:bg-muted'
+        }`}
+      >
+        {/* Avatar / Multi-select checkbox */}
+        <button
+          type="button"
+          onClick={(e) => onSelect(th.ID, e)}
+          className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white transition ${
+            selected ? 'bg-brand' : avatarColor(sender.email || sender.name)
+          }`}
+          aria-label={selected ? 'Deselect thread' : 'Select thread'}
+        >
+          {selected ? <Check className="w-5 h-5" /> : getInitials(sender.name)}
+        </button>
+
+        {/* Content */}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-brand" aria-label="Unread" />}
+              <span
+                className={`truncate text-sm ${unread ? 'font-bold text-foreground' : 'font-medium text-foreground/90'}`}
+              >
+                {sender.name}
+              </span>
+              {th.Count > 1 && (
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {th.Count}
+                </span>
+              )}
+              {securityStatus === 'verified' && (
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
+              )}
+              {(securityStatus === 'warning' || securityStatus === 'danger') && (
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+              )}
+            </div>
+            <span className={`shrink-0 text-xs ${unread ? 'font-semibold text-brand' : 'text-muted-foreground'}`}>
+              {formatRelativeDate(th.LastDate, locale)}
+            </span>
+          </div>
+
+          <div className={`mt-0.5 truncate text-sm ${unread ? 'font-semibold text-foreground' : 'text-foreground/85'}`}>
+            {th.Subject || '(No Subject)'}
+          </div>
+
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <p className="line-clamp-1 text-xs text-muted-foreground">{th.Snippet}</p>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {th.HasAttachments && <Paperclip className="w-3.5 h-3.5 text-muted-foreground" />}
+              <button
+                type="button"
+                onClick={(e) => onToggleStar(th, e)}
+                className="p-0.5 text-muted-foreground hover:text-amber-500"
+                aria-label={th.Flagged > 0 ? unstarLabel : starLabel}
+              >
+                <Star className={`w-4 h-4 ${th.Flagged > 0 ? 'fill-amber-400 text-amber-400' : ''}`} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  },
+);
+ThreadRow.displayName = 'ThreadRow';
 
 export const MailList: React.FC = () => {
   const {
@@ -64,7 +164,7 @@ export const MailList: React.FC = () => {
     return threads.filter((th) => th.Unread > 0);
   }, [threads, unreadOnly]);
 
-  const toggleSelect = (threadId: number, e?: React.MouseEvent) => {
+  const toggleSelect = useCallback((threadId: number, e?: React.MouseEvent) => {
     e?.stopPropagation();
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -72,7 +172,7 @@ export const MailList: React.FC = () => {
       else next.add(threadId);
       return next;
     });
-  };
+  }, []);
 
   const getMessageIdsForThreads = async (threadIds: number[]): Promise<number[]> => {
     const lists = await Promise.all(
@@ -84,22 +184,39 @@ export const MailList: React.FC = () => {
     return lists.flat();
   };
 
-  const handleToggleStar = async (th: ThreadSummary, e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      const full = await rpc.getThread(th.ID);
-      const latestId = full.Messages?.[full.Messages.length - 1]?.ID;
-      if (!latestId) return;
-      if (th.Flagged > 0) {
-        await rpc.setFlags([latestId], [], ['\\Flagged']);
-      } else {
-        await rpc.setFlags([latestId], ['\\Flagged'], []);
+  const handleToggleStar = useCallback(
+    async (th: ThreadSummary, e: React.MouseEvent) => {
+      e.stopPropagation();
+      try {
+        const full = await rpc.getThread(th.ID);
+        const latestId = full.Messages?.[full.Messages.length - 1]?.ID;
+        if (!latestId) return;
+        if (th.Flagged > 0) {
+          await rpc.setFlags([latestId], [], ['\\Flagged']);
+        } else {
+          await rpc.setFlags([latestId], ['\\Flagged'], []);
+        }
+        await refreshThreads(false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), 'error');
       }
-      await refreshThreads(false);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error');
-    }
-  };
+    },
+    [refreshThreads, showToast],
+  );
+
+  const handleOpenThread = useCallback(
+    (threadId: number) => {
+      openThread(threadId);
+    },
+    [openThread],
+  );
+
+  const handleStarClick = useCallback(
+    (th: ThreadSummary, e: React.MouseEvent) => {
+      void handleToggleStar(th, e);
+    },
+    [handleToggleStar],
+  );
 
   const handleBulkArchive = async () => {
     const ids = Array.from(selectedIds);
@@ -186,7 +303,9 @@ export const MailList: React.FC = () => {
     }
   };
 
-  const allFolders = Object.values(foldersByAccount).flat();
+  const allFolders = useMemo(() => Object.values(foldersByAccount).flat(), [foldersByAccount]);
+  const starLabel = t('star');
+  const unstarLabel = t('unstar');
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -415,81 +534,20 @@ export const MailList: React.FC = () => {
               </div>
             )}
 
-            {visibleThreads.map((th) => {
-              const sender = parseSenderName(th.From);
-              const unread = th.Unread > 0;
-              const selected = selectedIds.has(th.ID);
-              const securityStatus = th.Security?.Status;
-
-              return (
-                <div
-                  key={th.ID}
-                  onClick={() => (selectionMode ? toggleSelect(th.ID) : openThread(th.ID))}
-                  className={`flex cursor-pointer items-start gap-3 px-4 py-3.5 transition ${
-                    selected ? 'bg-brand/10' : 'hover:bg-muted/50 active:bg-muted'
-                  }`}
-                >
-                  {/* Avatar / Multi-select checkbox */}
-                  <button
-                    type="button"
-                    onClick={(e) => toggleSelect(th.ID, e)}
-                    className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white transition ${
-                      selected ? 'bg-brand' : avatarColor(sender.email || sender.name)
-                    }`}
-                    aria-label={selected ? 'Deselect thread' : 'Select thread'}
-                  >
-                    {selected ? <Check className="w-5 h-5" /> : getInitials(sender.name)}
-                  </button>
-
-                  {/* Content */}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-brand" aria-label="Unread" />}
-                        <span className={`truncate text-sm ${unread ? 'font-bold text-foreground' : 'font-medium text-foreground/90'}`}>
-                          {sender.name}
-                        </span>
-                        {th.Count > 1 && (
-                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                            {th.Count}
-                          </span>
-                        )}
-                        {securityStatus === 'verified' && (
-                          <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
-                        )}
-                        {(securityStatus === 'warning' || securityStatus === 'danger') && (
-                          <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-500" />
-                        )}
-                      </div>
-                      <span className={`shrink-0 text-xs ${unread ? 'font-semibold text-brand' : 'text-muted-foreground'}`}>
-                        {formatRelativeDate(th.LastDate, locale)}
-                      </span>
-                    </div>
-
-                    <div className={`mt-0.5 truncate text-sm ${unread ? 'font-semibold text-foreground' : 'text-foreground/85'}`}>
-                      {th.Subject || '(No Subject)'}
-                    </div>
-
-                    <div className="mt-0.5 flex items-center justify-between gap-2">
-                      <p className="line-clamp-1 text-xs text-muted-foreground">{th.Snippet}</p>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {th.HasAttachments && <Paperclip className="w-3.5 h-3.5 text-muted-foreground" />}
-                        <button
-                          type="button"
-                          onClick={(e) => void handleToggleStar(th, e)}
-                          className="p-0.5 text-muted-foreground hover:text-amber-500"
-                          aria-label={th.Flagged > 0 ? t('unstar') : t('star')}
-                        >
-                          <Star
-                            className={`w-4 h-4 ${th.Flagged > 0 ? 'fill-amber-400 text-amber-400' : ''}`}
-                          />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+            {visibleThreads.map((th) => (
+              <ThreadRow
+                key={th.ID}
+                thread={th}
+                selected={selectedIds.has(th.ID)}
+                selectionMode={selectionMode}
+                locale={locale}
+                starLabel={starLabel}
+                unstarLabel={unstarLabel}
+                onSelect={toggleSelect}
+                onOpen={handleOpenThread}
+                onToggleStar={handleStarClick}
+              />
+            ))}
 
             {nextCursor && (
               <div className="p-4 text-center">

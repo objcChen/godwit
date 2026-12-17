@@ -11,16 +11,28 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/plugins/sqlite"
 	"github.com/godwit-email/godwit/core"
 	"github.com/godwit-email/godwit/core/events"
 )
 
-const engineVersion = "0.1.0-mobile"
+const (
+	engineVersion       = "0.1.0-mobile"
+	defaultSyncTimeoutS = 90
+	minSyncTimeoutS     = 5
+	maxSyncTimeoutS     = 180
+	maxSyncConcurrency  = 3
+	maxNotifyPerSync    = 50
+	maxNotifyPerEvent   = 10
+	trimMinInterval     = 5 * time.Second
+	staleUploadMaxAge   = 24 * time.Hour
+)
 
 // Engine owns the embedded Godwit core.Service and in-process loopback HTTP/SSE
 // JSON-RPC server for the mobile app.
@@ -33,6 +45,7 @@ type Engine struct {
 	token    string
 
 	ctx      context.Context
+	uiCtx    context.Context
 	cancel   context.CancelFunc
 	svc      *core.Service
 	notifier NotifierBridge
@@ -43,6 +56,13 @@ type Engine struct {
 	wg     sync.WaitGroup
 	notMu  sync.Mutex
 	seenID map[int64]struct{}
+
+	syncMu       sync.Mutex
+	syncCancelMu sync.Mutex
+	syncCancel   context.CancelFunc
+
+	trimMu   sync.Mutex
+	lastTrim time.Time
 }
 
 // NewEngine constructs an idle Engine. Call Start to initialize storage and
@@ -100,6 +120,8 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 	}
 
 	uiCtx := core.WithUISession(ctx, svc)
+	_ = svc.SetUIForeground(uiCtx, true)
+	svc.SetInboxOnly(false)
 	api, err := newHTTPServer(e, svc, uiCtx, token, cacheDir, e.oauth)
 	if err != nil {
 		_ = svc.Close()
@@ -117,7 +139,10 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 
 	srv := &http.Server{
 		Handler:           api.handler(),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	e.running = true
@@ -126,6 +151,7 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 	e.cacheDir = cacheDir
 	e.token = token
 	e.ctx = ctx
+	e.uiCtx = uiCtx
 	e.cancel = cancel
 	e.svc = svc
 	e.notifier = notifier
@@ -139,6 +165,12 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 	go func() {
 		defer e.wg.Done()
 		_ = srv.Serve(ln)
+	}()
+
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		pruneStaleUploads(cacheDir, staleUploadMaxAge)
 	}()
 
 	if notifier != nil {
@@ -164,23 +196,33 @@ func (e *Engine) Stop() error {
 	ln := e.ln
 	svc := e.svc
 	e.cancel = nil
+	e.uiCtx = nil
 	e.srv = nil
 	e.ln = nil
 	e.svc = nil
 	e.notifier = nil
 	e.mu.Unlock()
 
+	e.CancelSync()
 	if cancel != nil {
 		cancel()
 	}
 	var shutdownErr error
 	if srv != nil {
-		sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if err := srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			shutdownErr = err
-			_ = srv.Close()
-		}
+		// Give active handlers a brief window to finish writing responses after
+		// ctx cancellation, then force-close any lingering StateNew/keep-alive
+		// loopback sockets so mobile shutdown never stalls for seconds.
+		sctx, scancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := srv.Shutdown(sctx)
 		scancel()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			closeSrvErr := srv.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				shutdownErr = err
+			} else if closeSrvErr != nil && !errors.Is(closeSrvErr, http.ErrServerClosed) {
+				shutdownErr = closeSrvErr
+			}
+		}
 	}
 	if ln != nil {
 		_ = ln.Close()
@@ -206,6 +248,56 @@ func (e *Engine) Version() string {
 	return engineVersion
 }
 
+// SetForeground notifies the embedded engine whether the mobile app is in the
+// foreground or background. When backgrounded, sync rounds are narrowed to
+// inbox-only and cached SQLite/Go heap memory is trimmed to reduce battery and
+// Jetsam/LMK pressure.
+func (e *Engine) SetForeground(on bool) {
+	e.mu.Lock()
+	running := e.running
+	svc := e.svc
+	uiCtx := e.uiCtx
+	e.mu.Unlock()
+	if !running || svc == nil || uiCtx == nil {
+		return
+	}
+	_ = svc.SetUIForeground(uiCtx, on)
+	svc.SetInboxOnly(!on)
+	if !on {
+		e.TrimMemory()
+	}
+}
+
+// TrimMemory releases unused SQLite page cache memory and returns free Go heap
+// pages back to the mobile OS. Rate-limited to avoid GC thrashing on rapid OS
+// callbacks.
+func (e *Engine) TrimMemory() {
+	sqlite.FlushAndReleaseAll()
+
+	e.trimMu.Lock()
+	now := time.Now()
+	shouldFreeOS := now.Sub(e.lastTrim) >= trimMinInterval
+	if shouldFreeOS {
+		e.lastTrim = now
+	}
+	e.trimMu.Unlock()
+
+	if shouldFreeOS {
+		debug.FreeOSMemory()
+	}
+}
+
+// CancelSync immediately cancels any in-flight SyncNow or SyncNowBounded call
+// (e.g., when iOS BGAppRefreshTask expires or Android WorkManager stops).
+func (e *Engine) CancelSync() {
+	e.syncCancelMu.Lock()
+	cancel := e.syncCancel
+	e.syncCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 type syncNowItem struct {
 	AccountID int64  `json:"accountId"`
 	MessageID int64  `json:"messageId"`
@@ -221,10 +313,29 @@ type syncNowSummary struct {
 	Errors         []string      `json:"errors"`
 }
 
-// SyncNow triggers a sync pass across all non-local accounts, collects newly
-// arrived unread messages, invokes NotifierBridge.NotifyNewMail for each new
-// message (when configured), and returns a JSON summary string.
+// SyncNow triggers a sync pass across all non-local accounts with the default
+// bounded timeout, collects newly arrived unread messages, invokes
+// NotifierBridge.NotifyNewMail for each new message (when configured), and
+// returns a JSON summary string.
 func (e *Engine) SyncNow() (string, error) {
+	return e.SyncNowBounded(defaultSyncTimeoutS)
+}
+
+// SyncNowBounded triggers a concurrency-capped, timeout-bounded sync pass across
+// all non-local accounts. Overlapping calls serialize cleanly, and CancelSync
+// aborts the active pass immediately.
+func (e *Engine) SyncNowBounded(timeoutSeconds int) (string, error) {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = defaultSyncTimeoutS
+	} else if timeoutSeconds < minSyncTimeoutS {
+		timeoutSeconds = minSyncTimeoutS
+	} else if timeoutSeconds > maxSyncTimeoutS {
+		timeoutSeconds = maxSyncTimeoutS
+	}
+
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
 	e.mu.Lock()
 	svc := e.svc
 	notifier := e.notifier
@@ -235,17 +346,26 @@ func (e *Engine) SyncNow() (string, error) {
 		return "", errors.New("godwitmobile: engine is not running")
 	}
 
-	ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(timeoutSeconds)*time.Second)
+	e.syncCancelMu.Lock()
+	e.syncCancel = cancel
+	e.syncCancelMu.Unlock()
+	defer func() {
+		e.syncCancelMu.Lock()
+		e.syncCancel = nil
+		e.syncCancelMu.Unlock()
+		cancel()
+	}()
 
 	ch, unsub := svc.Subscribe()
 	defer unsub()
 
-	var arrivalMu sync.Mutex
-	var arrived []struct {
+	type arrival struct {
 		accountID int64
 		msgID     int64
 	}
+	var arrivalMu sync.Mutex
+	var arrived []arrival
 	collectDone := make(chan struct{})
 	stopCollect := make(chan struct{})
 	go func() {
@@ -259,10 +379,10 @@ func (e *Engine) SyncNow() (string, error) {
 				if ev.Type == events.MessageReceived {
 					arrivalMu.Lock()
 					for _, mid := range ev.MessageIDs {
-						arrived = append(arrived, struct {
-							accountID int64
-							msgID     int64
-						}{accountID: ev.AccountID, msgID: mid})
+						if len(arrived) >= maxNotifyPerSync*4 {
+							break
+						}
+						arrived = append(arrived, arrival{accountID: ev.AccountID, msgID: mid})
 					}
 					arrivalMu.Unlock()
 				}
@@ -281,34 +401,68 @@ func (e *Engine) SyncNow() (string, error) {
 		return "", err
 	}
 
-	summary := syncNowSummary{
-		Items:  []syncNowItem{},
-		Errors: []string{},
-	}
+	var syncTargets []core.Account
 	for _, acc := range accounts {
 		if acc.Kind == core.KindLocalArchive {
 			continue
 		}
-		summary.SyncedAccounts++
-		if err := svc.SyncNow(ctx, acc.ID); err != nil {
-			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %s", acc.Email, svc.Redact(err.Error())))
+		syncTargets = append(syncTargets, acc)
+	}
+
+	summary := syncNowSummary{
+		SyncedAccounts: len(syncTargets),
+		Items:          []syncNowItem{},
+		Errors:         []string{},
+	}
+
+	if len(syncTargets) > 0 {
+		sem := make(chan struct{}, min(maxSyncConcurrency, len(syncTargets)))
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for _, acc := range syncTargets {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(acc core.Account) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				if err := svc.SyncNow(ctx, acc.ID); err != nil {
+					errMu.Lock()
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %s", acc.Email, svc.Redact(err.Error())))
+					errMu.Unlock()
+				}
+			}(acc)
 		}
+		wg.Wait()
 	}
 
 	// Drain briefly so any final bus events published right at SyncNow end are captured.
-	time.Sleep(50 * time.Millisecond)
+	if ctx.Err() == nil {
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
 	close(stopCollect)
 	<-collectDone
 
 	arrivalMu.Lock()
-	snapshot := append([]struct {
-		accountID int64
-		msgID     int64
-	}(nil), arrived...)
+	snapshot := append([]arrival(nil), arrived...)
 	arrivalMu.Unlock()
 
 	seenInPass := make(map[int64]struct{}, len(snapshot))
 	for _, a := range snapshot {
+		if len(summary.Items) >= maxNotifyPerSync {
+			break
+		}
 		if _, dup := seenInPass[a.msgID]; dup {
 			continue
 		}
@@ -392,7 +546,11 @@ func (e *Engine) watchNewMail(ctx context.Context, svc *core.Service, notifier N
 			if ev.Type != events.MessageReceived {
 				continue
 			}
+			notified := 0
 			for _, mid := range ev.MessageIDs {
+				if notified >= maxNotifyPerEvent {
+					break
+				}
 				if !e.markNotified(mid) {
 					continue
 				}
@@ -401,6 +559,7 @@ func (e *Engine) watchNewMail(ctx context.Context, svc *core.Service, notifier N
 					continue
 				}
 				notifier.NotifyNewMail(item.AccountID, item.MessageID, item.Sender, item.Subject, item.Snippet)
+				notified++
 			}
 		}
 	}

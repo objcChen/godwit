@@ -108,6 +108,9 @@ int gw_sqlite_open(const char *path, int read_only, int busy_ms, gw_sqlite_conn 
 	c->db = db;
 	c->timeout_ms = busy_ms < 0 ? 0 : busy_ms;
 	c->allow_control = 1;
+	/* Mobile-tuned per-connection defaults: keep temp tables in RAM and cap
+	 * page cache at 4 MiB per connection so 5-lane stores stay lean on iOS/Android. */
+	(void)sqlite3_exec(db, "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4000;", NULL, NULL, NULL);
 	sqlite3_set_authorizer(db, gw_authorizer, c);
 	sqlite3_busy_handler(db, gw_busy_handler, c);
 	*out_conn = c;
@@ -144,12 +147,35 @@ int gw_sqlite_autocommit(gw_sqlite_conn *c) {
 	return sqlite3_get_autocommit(c->db);
 }
 
+int gw_sqlite_release_memory(gw_sqlite_conn *c) {
+	if (c == NULL || c->db == NULL) {
+		return SQLITE_OK;
+	}
+	return sqlite3_db_release_memory(c->db);
+}
+
+int gw_sqlite_release_global_memory(int bytes) {
+	if (bytes <= 0) {
+		bytes = 4 * 1024 * 1024;
+	}
+	return sqlite3_release_memory(bytes);
+}
+
+int gw_sqlite_checkpoint_passive(gw_sqlite_conn *c) {
+	if (c == NULL || c->db == NULL) {
+		return SQLITE_OK;
+	}
+	return sqlite3_wal_checkpoint_v2(c->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+}
+
 static int gw_prepare_internal(gw_sqlite_conn *c, const char *sql, int sql_len, int control, sqlite3_stmt **out_stmt, int *out_ext_code, const char **out_msg, int *out_go_err) {
 	if (out_go_err) *out_go_err = 0;
+	const char *ptr = (sql == NULL || sql_len <= 0) ? "" : sql;
+	if (sql_len < 0) sql_len = 0;
 	c->allow_control = control;
 	sqlite3_stmt *stmt = NULL;
 	const char *tail = NULL;
-	int rc = sqlite3_prepare_v2(c->db, sql, sql_len, &stmt, &tail);
+	int rc = sqlite3_prepare_v2(c->db, ptr, sql_len, &stmt, &tail);
 	if (rc != SQLITE_OK) {
 		c->allow_control = 1;
 		gw_capture_error(c->db, rc, out_ext_code, out_msg);
@@ -161,11 +187,11 @@ static int gw_prepare_internal(gw_sqlite_conn *c, const char *sql, int sql_len, 
 		if (out_go_err) *out_go_err = 1; /* no statement */
 		return SQLITE_ERROR;
 	}
-	int offset = tail ? (int)(tail - sql) : sql_len;
+	int offset = tail ? (int)(tail - ptr) : sql_len;
 	while (offset < sql_len) {
 		sqlite3_stmt *extra = NULL;
 		const char *next_tail = NULL;
-		rc = sqlite3_prepare_v2(c->db, sql + offset, sql_len - offset, &extra, &next_tail);
+		rc = sqlite3_prepare_v2(c->db, ptr + offset, sql_len - offset, &extra, &next_tail);
 		if (rc != SQLITE_OK || extra != NULL) {
 			c->allow_control = 1;
 			if (rc != SQLITE_OK) {
@@ -177,7 +203,7 @@ static int gw_prepare_internal(gw_sqlite_conn *c, const char *sql, int sql_len, 
 			sqlite3_finalize(stmt);
 			return rc != SQLITE_OK ? rc : SQLITE_ERROR;
 		}
-		int next_offset = next_tail ? (int)(next_tail - sql) : sql_len;
+		int next_offset = next_tail ? (int)(next_tail - ptr) : sql_len;
 		if (next_offset <= offset) break;
 		offset = next_offset;
 	}

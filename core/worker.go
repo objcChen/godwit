@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/godwit-email/godwit/backend"
@@ -18,14 +19,20 @@ import (
 
 // Background sync timing; tests lower the backoff.
 var (
-	idleMax = 5 * time.Minute // longest IDLE on INBOX before a sync of every folder
+	idleMax = 15 * time.Minute // longest IDLE on INBOX before a sync of every folder
 	// watchMaxAge caps how long a Watch session (or a cached ErrUnsupported
 	// poll fallback) lives before re-dialing, so OS/PAC/VPN proxy changes take
 	// effect promptly and transient push refusals (e.g. EWS subscription
 	// quota) can recover without restarting.
-	watchMaxAge = 5 * time.Minute
-	backoffMin  = 2 * time.Second // first wait after a failure, doubled per failure
-	backoffMax  = 5 * time.Minute
+	watchMaxAge = 15 * time.Minute
+	// workerStartStagger spreads initial multi-account worker startups so all
+	// accounts do not TLS-dial and full-sync simultaneously at launch.
+	workerStartStagger    = 1500 * time.Millisecond
+	workerStartStaggerMax = 15 * time.Second
+	// maxConcurrentSyncs bounds background multi-account sync parallelism.
+	maxConcurrentSyncs = 4
+	backoffMin         = 2 * time.Second // first wait after a failure, doubled per failure
+	backoffMax         = 5 * time.Minute
 	// chatterWithin: a server update that ends IDLE sooner than this after it
 	// began is chatter. A run of chatter waits between rounds as failures do, so a
 	// server that keeps reporting changes (or one the sync itself sets off) cannot
@@ -88,9 +95,28 @@ type worker struct {
 	stopTimer func() bool
 }
 
+// workerJitter adds a deterministic per-account 0..+20% spread to long
+// periodic intervals (idleMax, watchMaxAge) so multiple accounts do not align
+// into a thundering herd. Short test durations (<1m) are returned unchanged.
+func workerJitter(id int64, base time.Duration) time.Duration {
+	if base < time.Minute {
+		return base
+	}
+	span := uint64(base / 5)
+	if span == 0 {
+		return base
+	}
+	h := uint64(id) * 2654435761
+	return base + time.Duration(h%span)
+}
+
 // startWorker starts the account's worker if AutoSync is on, the service is open
 // and the account has none yet.
 func (s *Service) startWorker(id int64) {
+	s.startWorkerWithDelay(id, 0)
+}
+
+func (s *Service) startWorkerWithDelay(id int64, initialDelay time.Duration) {
 	if !s.opts.AutoSync {
 		return
 	}
@@ -107,7 +133,7 @@ func (s *Service) startWorker(id int64) {
 	s.workers[id] = w
 	go func() {
 		defer close(w.done)
-		s.runWorker(ctx, id, w)
+		s.runWorker(ctx, id, w, initialDelay)
 		s.workersMu.Lock()
 		if w.stopTimer != nil {
 			w.stopTimer() // ctx is done: none is set again
@@ -117,6 +143,17 @@ func (s *Service) startWorker(id int64) {
 			beforeWorkerExit()
 		}
 	}()
+}
+
+func initialWorkerDelay(index int) time.Duration {
+	if index <= 0 || testing.Testing() || workerStartStagger <= 0 {
+		return 0
+	}
+	d := time.Duration(index) * workerStartStagger
+	if workerStartStaggerMax > 0 && d > workerStartStaggerMax {
+		return workerStartStaggerMax
+	}
+	return d
 }
 
 // stopWorker stops the account's worker, if any, and waits for it to exit. The
@@ -237,8 +274,11 @@ func (s *Service) armWorker(id int64, w *worker) {
 	})
 }
 
-func (s *Service) runWorker(ctx context.Context, id int64, w *worker) {
+func (s *Service) runWorker(ctx context.Context, id int64, w *worker, initialDelay time.Duration) {
 	wake := w.wake
+	if initialDelay > 0 && !waitOrWake(ctx, initialDelay, wake) {
+		return
+	}
 	var aw accountWatch
 	defer aw.close()
 	var delay, pace time.Duration
@@ -267,12 +307,12 @@ func (s *Service) runWorker(ctx context.Context, id int64, w *worker) {
 			only = nil
 		}
 		if only == nil {
-			fullBy = time.Now().Add(idleMax)
+			fullBy = time.Now().Add(workerJitter(id, idleMax))
 		}
 		if s.inboxRounds.Load() && !full {
 			if refs := s.inboxOnly(ctx, id); len(refs) > 0 {
 				only = refs
-				fullBy = time.Now().Add(idleMax) // a full round waits for the window
+				fullBy = time.Now().Add(workerJitter(id, idleMax)) // a full round waits for the window
 			}
 		}
 		poll := s.imapPollInterval(ctx, id)
@@ -551,7 +591,7 @@ func (aw *accountWatch) start(ctx context.Context, s *Service, id int64, fullBy 
 	case <-updates:
 		aw.touched() // the first wake is for what changed before: this round syncs it
 		aw.active = true
-		exp := time.Now().Add(watchMaxAge)
+		exp := time.Now().Add(workerJitter(id, watchMaxAge))
 		if !fullBy.IsZero() && fullBy.Before(exp) {
 			exp = fullBy
 		}
@@ -576,7 +616,7 @@ func (aw *accountWatch) start(ctx context.Context, s *Service, id int64, fullBy 
 		}
 		if errors.Is(err, backend.ErrUnsupported) {
 			aw.poll = d.PollInterval // the backend contract holds it above 0
-			aw.expires = time.Now().Add(watchMaxAge)
+			aw.expires = time.Now().Add(workerJitter(id, watchMaxAge))
 		}
 		return d.PollInterval, nil
 	case <-ctx.Done():

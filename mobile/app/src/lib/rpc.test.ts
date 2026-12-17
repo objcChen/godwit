@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mobileBridge } from './bridge';
 import { GodwitRpcClient, RpcError } from './rpc';
 
 describe('GodwitRpcClient', () => {
@@ -149,5 +150,34 @@ describe('GodwitRpcClient', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('http://127.0.0.1:49152/media/upload');
     expect(init.headers.Authorization).toBe('Bearer secret-token-abc');
+  });
+
+  it('rebinds native connection info once on transient loopback network failure', async () => {
+    const refreshedConn = {
+      ...conn,
+      port: 51234,
+      token: 'fresh-token-xyz',
+    };
+    const spy = vi.spyOn(mobileBridge, 'getConnectionInfo').mockResolvedValueOnce(refreshedConn);
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const client = new GodwitRpcClient(fetchMock);
+    client.setConnection(conn);
+
+    const accounts = await client.listAccounts();
+    expect(accounts).toEqual([]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe('http://127.0.0.1:51234/rpc');
+    expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer fresh-token-xyz');
+    spy.mockRestore();
   });
 });

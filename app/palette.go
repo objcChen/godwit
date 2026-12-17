@@ -58,8 +58,9 @@ type palette struct {
 
 	asking bool // Tab made the box a question to Wit
 
-	m     paletteMenu        // ⌥↵'s
-	cards map[int64]*palCard // by message id, loaded as each is chosen
+	m          paletteMenu        // ⌥↵'s
+	cards      map[int64]*palCard // by message id, loaded as each is chosen
+	cardsOrder []int64            // LRU order for cards
 }
 
 // palItem is a row of the palette: what it shows and what choosing it does.

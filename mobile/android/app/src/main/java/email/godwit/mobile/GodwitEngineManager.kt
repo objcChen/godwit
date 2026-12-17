@@ -12,6 +12,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
@@ -24,6 +26,7 @@ object GodwitEngineManager {
     private const val PREFS_NAME = "godwit_engine_prefs"
     private const val KEY_BG_ENABLED = "bg_sync_enabled"
     private const val KEY_BG_INTERVAL = "bg_sync_interval_minutes"
+    private const val IDLE_BACKGROUND_STOP_SECONDS = 45L
 
     data class ConnectionSnapshot(
         val port: Int,
@@ -32,11 +35,17 @@ object GodwitEngineManager {
     )
 
     private val lock = Any()
+    private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "godwit-idle-reaper").apply { isDaemon = true }
+    }
     private var engine: Engine? = null
     private var boundPort: Int = 0
     private var bearerToken: String = ""
     private var keystoreBridge: GodwitKeystoreBridge? = null
     private var notifierBridge: GodwitNotifierBridge? = null
+    private var isForeground: Boolean = false
+    private var activeSyncCount: Int = 0
+    private var pendingIdleStop: ScheduledFuture<*>? = null
 
     fun dataDir(context: Context): File {
         val dir = File(context.applicationContext.filesDir, "godwit")
@@ -97,6 +106,7 @@ object GodwitEngineManager {
             engine = newEngine
             boundPort = portLong.toInt()
             bearerToken = token
+            newEngine.setForeground(isForeground)
 
             return ConnectionSnapshot(
                 port = boundPort,
@@ -106,14 +116,60 @@ object GodwitEngineManager {
         }
     }
 
+    fun onForeground(context: Context) {
+        val active: Engine?
+        synchronized(lock) {
+            isForeground = true
+            pendingIdleStop?.cancel(false)
+            pendingIdleStop = null
+            active = engine
+        }
+        if (active != null) {
+            active.setForeground(true)
+        } else {
+            ensureStarted(context)
+        }
+    }
+
+    fun onBackground(context: Context, isOAuthInProgress: () -> Boolean) {
+        val active: Engine?
+        synchronized(lock) {
+            isForeground = false
+            active = engine
+            pendingIdleStop?.cancel(false)
+            pendingIdleStop = idleScheduler.schedule({
+                val shouldStop = synchronized(lock) {
+                    !isForeground && activeSyncCount == 0 && !isOAuthInProgress()
+                }
+                if (shouldStop) {
+                    stop()
+                }
+            }, IDLE_BACKGROUND_STOP_SECONDS, TimeUnit.SECONDS)
+        }
+        active?.setForeground(false)
+    }
+
+    fun trimMemory() {
+        val active = synchronized(lock) { engine }
+        active?.trimMemory()
+    }
+
+    fun cancelSync() {
+        val active = synchronized(lock) { engine }
+        active?.cancelSync()
+    }
+
     fun stop() {
         val active: Engine?
         synchronized(lock) {
+            pendingIdleStop?.cancel(false)
+            pendingIdleStop = null
             active = engine
             engine = null
             boundPort = 0
         }
         try {
+            active?.cancelSync()
             active?.stop()
         } catch (_: Exception) {
         }
@@ -127,18 +183,41 @@ object GodwitEngineManager {
     }
 
     fun syncNow(context: Context): JSONObject {
-        ensureStarted(context)
-        val active = synchronized(lock) { engine }
-            ?: throw IllegalStateException("Engine is not running")
-        val rawJson = active.syncNow()
-        return try {
-            JSONObject(rawJson)
-        } catch (_: Exception) {
-            JSONObject().apply {
-                put("syncedAccounts", 0)
-                put("newMessages", 0)
-                put("items", JSONArray())
-                put("errors", JSONArray())
+        return syncNowBounded(context, 90)
+    }
+
+    fun syncNowBounded(context: Context, timeoutSeconds: Int): JSONObject {
+        synchronized(lock) {
+            activeSyncCount++
+            pendingIdleStop?.cancel(false)
+            pendingIdleStop = null
+        }
+        try {
+            ensureStarted(context)
+            val active = synchronized(lock) { engine }
+                ?: throw IllegalStateException("Engine is not running")
+            val rawJson = active.syncNowBounded(timeoutSeconds.toLong())
+            return try {
+                JSONObject(rawJson)
+            } catch (_: Exception) {
+                JSONObject().apply {
+                    put("syncedAccounts", 0)
+                    put("newMessages", 0)
+                    put("items", JSONArray())
+                    put("errors", JSONArray())
+                }
+            }
+        } finally {
+            val stopAfterBackgroundSync = synchronized(lock) {
+                activeSyncCount = (activeSyncCount - 1).coerceAtLeast(0)
+                !isForeground && activeSyncCount == 0 && !GodwitEnginePlugin.isOAuthInProgress()
+            }
+            if (stopAfterBackgroundSync) {
+                // Background WorkManager pass finished while app is not in foreground:
+                // shut down cleanly so IMAP IDLE sockets do not drain battery in background.
+                stop()
+            } else {
+                trimMemory()
             }
         }
     }

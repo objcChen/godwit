@@ -16,12 +16,18 @@ class GodwitSyncWorker(
 
     override fun doWork(): Result {
         return try {
-            val summary = GodwitEngineManager.syncNow(applicationContext)
+            // Bounded timeout + automatic engine shutdown on completion when app is backgrounded.
+            val summary = GodwitEngineManager.syncNowBounded(applicationContext, 45)
             Log.i("GodwitSyncWorker", "Background sync completed: $summary")
             Result.success()
         } catch (e: Exception) {
             Log.e("GodwitSyncWorker", "Background sync failed", e)
-            Result.retry()
+            if (isStopped) Result.failure() else Result.retry()
         }
+    }
+
+    override fun onStopped() {
+        super.onStopped()
+        GodwitEngineManager.cancelSync()
     }
 }

@@ -18,9 +18,11 @@ describe('htmlSanitizer', () => {
 
     const allowed = rewriteEmailHtml(html, true, (u) => `http://127.0.0.1:9999/media/image?url=${encodeURIComponent(u)}`);
     expect(allowed).toContain('http://127.0.0.1:9999/media/image?url=https%3A%2F%2Fimg.example.com%2Fa.jpg');
+    expect(allowed).toContain('loading="lazy"');
+    expect(allowed).toContain('decoding="async"');
   });
 
-  it('generates dark mode srcDoc with plain text fallback', () => {
+  it('generates dark mode srcDoc with plain text fallback and deduplicated height observer', () => {
     const doc = buildMobileEmailSrcDoc({
       html: '',
       text: 'Hello <world>',
@@ -30,5 +32,7 @@ describe('htmlSanitizer', () => {
     });
     expect(doc).toContain('#191b20');
     expect(doc).toContain('Hello &lt;world&gt;');
+    expect(doc).toContain('ResizeObserver');
+    expect(doc).toContain('Math.abs(h - lastH) > 2');
   });
 });

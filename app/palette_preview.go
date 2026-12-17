@@ -49,18 +49,24 @@ func (p *palette) preview(m core.MessageSummary) {
 	}
 }
 
+func (p *palette) clearCards() {
+	p.cards = nil
+	p.cardsOrder = nil
+}
+
 // card is m's palCard, loading it off the UI thread the first time. The
 // avatar keeps to the remote-image setting, never this message's manual
 // permission, and waits while settings are unsaved, as the reader's does.
 func (p *palette) card(m core.MessageSummary) *palCard {
 	if pc := p.cards[m.ID]; pc != nil {
+		lruTouch(&p.cardsOrder, m.ID)
 		return pc
 	}
 	pc := &palCard{}
 	if p.cards == nil {
 		p.cards = map[int64]*palCard{}
 	}
-	p.cards[m.ID] = pc
+	lruPut(p.cards, &p.cardsOrder, maxPaletteCards, m.ID, pc)
 	a, id, atts := p.a, m.ID, m.HasAttachments
 	settled := a.avatarPolicyVer == a.avatarPolicySavedVer
 	var img ui.ImageSource

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -28,21 +28,25 @@ import { rpc } from '../lib/rpc';
 import { useApp } from '../state/AppContext';
 import type { AppliedLabel, AttachmentInfo, Message, Thread } from '../types/godwit';
 
-const EmailBodyFrame: React.FC<{
+const EmailBodyFrame = React.memo<{
   message: Message;
   darkMode: boolean;
   allowRemoteImages: boolean;
-}> = ({ message, darkMode, allowRemoteImages }) => {
+}>(({ message, darkMode, allowRemoteImages }) => {
   const [height, setHeight] = useState(220);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
-  const srcDoc = buildMobileEmailSrcDoc({
-    html: message.HTML,
-    text: message.Text,
-    darkMode,
-    allowRemoteImages,
-    buildImageUrl: (src) => rpc.buildImageUrl(src),
-  });
+  const srcDoc = useMemo(
+    () =>
+      buildMobileEmailSrcDoc({
+        html: message.HTML,
+        text: message.Text,
+        darkMode,
+        allowRemoteImages,
+        buildImageUrl: (src) => rpc.buildImageUrl(src),
+      }),
+    [message.HTML, message.Text, darkMode, allowRemoteImages],
+  );
 
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
@@ -53,11 +57,17 @@ const EmailBodyFrame: React.FC<{
         ev.data.type === 'godwit-reader-height' &&
         typeof ev.data.height === 'number'
       ) {
-        setHeight(Math.max(120, Math.min(ev.data.height + 16, 4200)));
+        const clamped = Math.max(120, Math.min(ev.data.height + 16, 4200));
+        setHeight((prev) => (Math.abs(prev - clamped) > 2 ? clamped : prev));
       }
     };
     window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
+    return () => {
+      window.removeEventListener('message', onMsg);
+      if (iframeRef.current) {
+        iframeRef.current.srcdoc = '';
+      }
+    };
   }, []);
 
   return (
@@ -70,7 +80,8 @@ const EmailBodyFrame: React.FC<{
       className="w-full border-0 bg-transparent"
     />
   );
-};
+});
+EmailBodyFrame.displayName = 'EmailBodyFrame';
 
 export const MessageReader: React.FC = () => {
   const {
@@ -104,16 +115,39 @@ export const MessageReader: React.FC = () => {
   const [showTranslation, setShowTranslation] = useState(false);
 
   const aiCancelRef = useRef<(() => void) | null>(null);
+  const aiFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiPendingBufferRef = useRef('');
+
+  const clearAiFlush = () => {
+    if (aiFlushTimerRef.current !== null) {
+      clearTimeout(aiFlushTimerRef.current);
+      aiFlushTimerRef.current = null;
+    }
+    aiPendingBufferRef.current = '';
+  };
 
   useEffect(() => {
     return () => {
       aiCancelRef.current?.();
+      clearAiFlush();
     };
   }, []);
 
   useEffect(() => {
     if (!activeThreadId) return;
     let cancelled = false;
+
+    // Immediately release previous thread's HTML payloads and cancel active AI streams.
+    aiCancelRef.current?.();
+    aiCancelRef.current = null;
+    clearAiFlush();
+    setThread(null);
+    setLoadedMessages({});
+    setExpandedIds(new Set());
+    setRemoteLoadedIds(new Set());
+    setAppliedLabels([]);
+    setSummarizing(false);
+    setTranslating(false);
 
     const load = async () => {
       setLoading(true);
@@ -253,24 +287,39 @@ export const MessageReader: React.FC = () => {
   const runSummarize = () => {
     if (!replyTargetId) return;
     aiCancelRef.current?.();
+    clearAiFlush();
     setSummaryText('');
     setSummarizing(true);
+    const flushSummary = () => {
+      aiFlushTimerRef.current = null;
+      const chunk = aiPendingBufferRef.current;
+      if (!chunk) return;
+      aiPendingBufferRef.current = '';
+      setSummaryText((prev) => prev + chunk);
+    };
     aiCancelRef.current = rpc.runSkill(
       'summarize',
       { Kind: 'message', ID: replyTargetId },
       {
         onMessage: (ev) => {
           if (ev.Kind === 'text' && ev.Text) {
-            setSummaryText((prev) => prev + ev.Text);
+            aiPendingBufferRef.current += ev.Text;
+            if (aiFlushTimerRef.current === null) {
+              aiFlushTimerRef.current = setTimeout(flushSummary, 32);
+            }
           } else if (ev.Kind === 'error' && ev.Err) {
             showToast(ev.Err.Msg || ev.Err.Code || 'AI error', 'error');
           }
         },
         onError: (err) => {
+          flushSummary();
           showToast(err.message, 'error');
           setSummarizing(false);
         },
-        onEnd: () => setSummarizing(false),
+        onEnd: () => {
+          flushSummary();
+          setSummarizing(false);
+        },
       },
     );
   };
@@ -282,25 +331,40 @@ export const MessageReader: React.FC = () => {
       return;
     }
     aiCancelRef.current?.();
+    clearAiFlush();
     setTranslationText('');
     setTranslating(true);
     setShowTranslation(true);
+    const flushTranslation = () => {
+      aiFlushTimerRef.current = null;
+      const chunk = aiPendingBufferRef.current;
+      if (!chunk) return;
+      aiPendingBufferRef.current = '';
+      setTranslationText((prev) => prev + chunk);
+    };
     aiCancelRef.current = rpc.runSkill(
       'translate',
       { Kind: 'message', ID: replyTargetId, PreserveHTML: false },
       {
         onMessage: (ev) => {
           if (ev.Kind === 'text' && ev.Text) {
-            setTranslationText((prev) => prev + ev.Text);
+            aiPendingBufferRef.current += ev.Text;
+            if (aiFlushTimerRef.current === null) {
+              aiFlushTimerRef.current = setTimeout(flushTranslation, 32);
+            }
           } else if (ev.Kind === 'error' && ev.Err) {
             showToast(ev.Err.Msg || ev.Err.Code || 'AI error', 'error');
           }
         },
         onError: (err) => {
+          flushTranslation();
           showToast(err.message, 'error');
           setTranslating(false);
         },
-        onEnd: () => setTranslating(false),
+        onEnd: () => {
+          flushTranslation();
+          setTranslating(false);
+        },
       },
     );
   };

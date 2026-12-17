@@ -105,6 +105,23 @@ func (e *Engine) Port() int
 //   }
 func (e *Engine) SyncNow() (string, error)
 
+// SyncNowBounded triggers a concurrency-capped (max 3), timeout-bounded sync
+// pass (clamped to 5..180s). Preferred by iOS BGAppRefreshTask (22s) and
+// Android WorkManager (45s) background tasks.
+func (e *Engine) SyncNowBounded(timeoutSeconds int) (string, error)
+
+// CancelSync immediately aborts any in-flight SyncNow or SyncNowBounded pass.
+func (e *Engine) CancelSync()
+
+// SetForeground notifies the embedded engine of app foreground/background state.
+// Backgrounding narrows sync workers to inbox-only, runs non-blocking passive
+// WAL checkpoints on idle connections, and trims SQLite/Go heap memory.
+func (e *Engine) SetForeground(on bool)
+
+// TrimMemory flushes idle SQLite page caches and returns free Go heap pages to
+// the OS (rate-limited to avoid GC thrashing).
+func (e *Engine) TrimMemory()
+
 // HandleOAuthCallback relays an OAuth redirect URL captured by the native shell
 // (ASWebAuthenticationSession / Chrome Custom Tabs / deep link) into the active
 // OAuth flow. Supports both loopback callback URLs (http://localhost:<port>/callback?...)

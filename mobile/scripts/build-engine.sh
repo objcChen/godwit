@@ -26,14 +26,23 @@ done
 
 mkdir -p "${ARTIFACTS_DIR}"
 
-GO_BIN="$(command -v mise >/dev/null 2>&1 && echo "mise exec -- go" || echo "go")"
-GOMOBILE_BIN="$(command -v gomobile 2>/dev/null || echo "$HOME/go/bin/gomobile")"
+if command -v mise >/dev/null 2>&1; then
+  GO_BIN="mise exec -- go"
+  GOMOBILE_BIN="$(mise exec -- command -v gomobile 2>/dev/null || true)"
+else
+  GO_BIN="go"
+  GOMOBILE_BIN="$(command -v gomobile 2>/dev/null || true)"
+fi
 
-if [[ ! -x "${GOMOBILE_BIN}" ]]; then
+if [[ -z "${GOMOBILE_BIN}" || ! -x "${GOMOBILE_BIN}" ]]; then
   echo "Installing gomobile..."
   eval "${GO_BIN} install golang.org/x/mobile/cmd/gomobile@latest"
   eval "${GO_BIN} install golang.org/x/mobile/cmd/gobind@latest"
-  GOMOBILE_BIN="$HOME/go/bin/gomobile"
+  if command -v mise >/dev/null 2>&1; then
+    GOMOBILE_BIN="$(mise exec -- command -v gomobile 2>/dev/null || echo "$HOME/go/bin/gomobile")"
+  else
+    GOMOBILE_BIN="$(command -v gomobile 2>/dev/null || echo "$HOME/go/bin/gomobile")"
+  fi
 fi
 
 # Determine bindable package relative to mobile/engine (defaults to ./godwitmobile if present, else .)

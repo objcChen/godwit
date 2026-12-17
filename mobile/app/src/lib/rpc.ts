@@ -124,25 +124,46 @@ export class GodwitRpcClient {
   }
 
   async call<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
-    const conn = await this.ensureConnected();
+    let conn = await this.ensureConnected();
     if (conn.mode === 'mock') {
       return (await mockBackend.call(method, params)) as T;
     }
 
-    const id = this.nextId++;
-    const res = await this.fetchImpl(`${this.getBaseUrl()}/rpc`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${conn.token}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        method,
-        params,
-      }),
-    });
+    const execute = async (activeConn: ConnectionInfo): Promise<Response> => {
+      const id = this.nextId++;
+      return this.fetchImpl(`http://127.0.0.1:${activeConn.port}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeConn.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method,
+          params,
+        }),
+      });
+    };
+
+    let res: Response;
+    try {
+      res = await execute(conn);
+    } catch (err) {
+      // On native mobile shells, the embedded Go engine may stop while backgrounded
+      // and bind a fresh loopback port when woken. Re-fetch ConnectionInfo once.
+      if (conn.mode === 'native') {
+        mobileBridge.resetCache();
+        conn = await mobileBridge.getConnectionInfo();
+        this.conn = conn;
+        if (conn.mode === 'mock') {
+          return (await mockBackend.call(method, params)) as T;
+        }
+        res = await execute(conn);
+      } else {
+        throw err;
+      }
+    }
 
     if (res.status === 401) {
       throw new RpcError(401, 'Unauthorized: invalid engine bearer token');
@@ -165,6 +186,7 @@ export class GodwitRpcClient {
   stream<T = unknown>(method: string, params: unknown[], handlers: StreamHandlers<T>): () => void {
     const controller = new AbortController();
     let mockCancel: (() => void) | null = null;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let active = true;
 
     const start = async () => {
@@ -201,6 +223,7 @@ export class GodwitRpcClient {
         }
 
         const reader = res.body.getReader();
+        activeReader = reader;
         const decoder = new TextDecoder();
         let buffer = '';
         let currentEvent = 'message';
@@ -240,35 +263,46 @@ export class GodwitRpcClient {
           }
         };
 
-        while (active) {
-          const { done, value } = await reader.read();
-          if (done) {
-            if (buffer.trim().length > 0) {
-              const remaining = buffer.split(/\r?\n/);
-              for (const line of remaining) {
-                if (line.startsWith('event:')) currentEvent = line.slice(6).trim();
-                else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        try {
+          while (active) {
+            const { done, value } = await reader.read();
+            if (done) {
+              if (buffer.trim().length > 0) {
+                const remaining = buffer.split(/\r?\n/);
+                for (const line of remaining) {
+                  if (line.startsWith('event:')) currentEvent = line.slice(6).trim();
+                  else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+                }
+                flushFrame();
               }
-              flushFrame();
+              if (active) {
+                handlers.onEnd?.();
+              }
+              break;
             }
-            handlers.onEnd?.();
-            break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              if (line === '') {
+                flushFrame();
+              } else if (line.startsWith(':')) {
+                // SSE comment / heartbeat ping
+              } else if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
           }
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? '';
-
-          for (const line of lines) {
-            if (line === '') {
-              flushFrame();
-            } else if (line.startsWith(':')) {
-              // SSE comment / heartbeat ping
-            } else if (line.startsWith('event:')) {
-              currentEvent = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trimStart());
-            }
+        } finally {
+          activeReader = null;
+          try {
+            reader.releaseLock();
+          } catch {
+            // already released
           }
         }
       } catch (err) {
@@ -284,6 +318,10 @@ export class GodwitRpcClient {
     return () => {
       active = false;
       controller.abort();
+      if (activeReader) {
+        void activeReader.cancel().catch(() => {});
+        activeReader = null;
+      }
       mockCancel?.();
     };
   }

@@ -21,10 +21,15 @@ import (
 // block, shown large, bold, letter-spaced or monospaced. "" for none or
 // several.
 func EmphasizedCode(subject, text, htmlBody string) string {
-	if htmlBody == "" || replySubject.MatchString(simplified(subject)) {
+	pm := newParsedMail(text, htmlBody)
+	return emphasizedCodeParsed(subject, &pm)
+}
+
+func emphasizedCodeParsed(subject string, pm *parsedMail) string {
+	if pm.htmlBody == "" || replySubject.MatchString(simplified(subject)) {
 		return ""
 	}
-	_, doc := unquoted(text, htmlBody)
+	_, doc := pm.ensureParsed()
 	if doc == nil {
 		return ""
 	}
@@ -61,15 +66,20 @@ func EmphasizedCode(subject, text, htmlBody string) string {
 // speaks of that, else signing in. "" for none, several, or a security
 // alert, whose button reviews activity.
 func PrimaryButton(subject, text, htmlBody string) (link, kind string) {
+	pm := newParsedMail(text, htmlBody)
+	return primaryButtonParsed(subject, &pm)
+}
+
+func primaryButtonParsed(subject string, pm *parsedMail) (link, kind string) {
 	subject = simplified(subject)
-	if htmlBody == "" || replySubject.MatchString(subject) {
+	if pm.htmlBody == "" || replySubject.MatchString(subject) {
 		return "", ""
 	}
-	plain, doc := unquoted(text, htmlBody)
+	_, doc := pm.ensureParsed()
 	if doc == nil {
 		return "", ""
 	}
-	body := simplified(plain)
+	body := pm.body()
 	if linkAlert.MatchString(subject) || linkAlert.MatchString(body) {
 		return "", ""
 	}

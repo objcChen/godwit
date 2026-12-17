@@ -77,19 +77,113 @@ var codeWord = ci(words(func(l lexicon) string { return l.codeWords }))
 var explicitCode = ci(`[:：=]|` + copulas)
 var codeBefore = ci(codeToken + `\s*` + words(func(l lexicon) string { return l.codeBefore }) + `\s*` + codeHint)
 
+// parsedMail caches the expensive HTML parse, quote-stripping, HTMLToText,
+// simplified-Chinese normalization, and anchor extraction across SignInCode,
+// ActionLink, EmphasizedCode, and PrimaryButton so one message is parsed once.
+type parsedMail struct {
+	plain    string
+	htmlBody string
+
+	parsed      bool
+	unquotedTxt string
+	doc         *html.Node
+
+	hasBody        bool
+	simplifiedBody string
+	bodyLines      []string
+	bodyHTTPS      bool
+
+	hasPlainLines bool
+	plainLines    []string
+	plainHTTPS    bool
+
+	hasAnchors bool
+	anchors    []parsedAnchor
+}
+
+type parsedAnchor struct {
+	label string
+	href  string
+}
+
+func newParsedMail(text, htmlBody string) parsedMail {
+	return parsedMail{plain: text, htmlBody: htmlBody}
+}
+
+func (p *parsedMail) ensureParsed() (string, *html.Node) {
+	if !p.parsed {
+		p.unquotedTxt, p.doc = unquoted(p.plain, p.htmlBody)
+		p.parsed = true
+	}
+	return p.unquotedTxt, p.doc
+}
+
+func (p *parsedMail) body() string {
+	if !p.hasBody {
+		txt, _ := p.ensureParsed()
+		p.simplifiedBody = simplified(txt)
+		p.bodyHTTPS = strings.Contains(p.simplifiedBody, "https://")
+		p.hasBody = true
+	}
+	return p.simplifiedBody
+}
+
+func (p *parsedMail) lines() ([]string, bool) {
+	p.body()
+	if p.bodyHTTPS && p.bodyLines == nil {
+		p.bodyLines = strings.Split(p.simplifiedBody, "\n")
+	}
+	return p.bodyLines, p.bodyHTTPS
+}
+
+func (p *parsedMail) fallbackPlainLines() ([]string, bool) {
+	if !p.hasPlainLines {
+		p.hasPlainLines = true
+		if strings.Contains(p.plain, "https://") {
+			s := simplified(beforeReply(p.plain))
+			if strings.Contains(s, "https://") {
+				p.plainHTTPS = true
+				p.plainLines = strings.Split(s, "\n")
+			}
+		}
+	}
+	return p.plainLines, p.plainHTTPS
+}
+
+// SignInFinds extracts a mail's sign-in code and action link in a single parse
+// pass across SignInCode, ActionLink, and (when codeMail) EmphasizedCode /
+// PrimaryButton.
+func SignInFinds(subject, text, htmlBody string, codeMail bool) (code, link, kind string) {
+	pm := newParsedMail(text, htmlBody)
+	code = signInCodeParsed(subject, &pm)
+	if code == "" && text != "" && strings.Contains(strings.ToLower(htmlBody), "<img") {
+		plainPM := newParsedMail(text, "")
+		code = signInCodeParsed(subject, &plainPM)
+	}
+	link, kind = actionLinkParsed(subject, &pm)
+	if codeMail && code == "" && link == "" {
+		if code = emphasizedCodeParsed(subject, &pm); code == "" {
+			link, kind = primaryButtonParsed(subject, &pm)
+		}
+	}
+	return code, link, kind
+}
+
 // SignInCode recognizes an explicit code in the subject or unquoted text.
 // Conflicting candidates are left to the reader rather than guessed.
 func SignInCode(subject, text, htmlBody string) string {
-	code := signInCode(subject, text, htmlBody)
+	pm := newParsedMail(text, htmlBody)
+	code := signInCodeParsed(subject, &pm)
 	if code == "" && text != "" && strings.Contains(strings.ToLower(htmlBody), "<img") { // an HTML part may show the code as an image; its text part spells it out
-		code = signInCode(subject, text, "")
+		plainPM := newParsedMail(text, "")
+		code = signInCodeParsed(subject, &plainPM)
 	}
 	return code
 }
 
-func signInCode(subject, text, htmlBody string) string {
-	text, doc := unquoted(text, htmlBody)
-	if htmlBody != "" && doc == nil {
+func signInCodeParsed(subject string, pm *parsedMail) string {
+	text, doc := pm.ensureParsed()
+	if pm.htmlBody != "" && doc == nil {
 		return ""
 	}
 	if replySubject.MatchString(simplified(subject)) {
