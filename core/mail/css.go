@@ -308,10 +308,39 @@ next:
 	return out
 }
 
+// viewportHeightFeatures are @media features that depend on the iframe's own
+// height. Because the reader sizes the iframe to the rendered mail height, rules
+// conditioned on these features (such as Google's `(max-width:767px) and
+// (orientation:landscape)`) create a self-referential layout oscillation loop.
+var viewportHeightFeatures = map[string]bool{
+	"orientation":      true,
+	"height":           true,
+	"min-height":       true,
+	"max-height":       true,
+	"aspect-ratio":     true,
+	"min-aspect-ratio": true,
+	"max-aspect-ratio": true,
+}
+
+func isViewportHeightFeature(ts []*scanner.Token) bool {
+	if len(ts) == 0 || !isChar(ts[0], "(") {
+		return false
+	}
+	for _, t := range ts[1:] {
+		if t.Type == scanner.TokenS {
+			continue
+		}
+		return t.Type == scanner.TokenIdent && viewportHeightFeatures[strings.ToLower(t.Value)]
+	}
+	return false
+}
+
 // mediaQuery is the media query list of an @media prelude, with each
 // (prefers-color-scheme: dark|light) feature made an always true one, and the
 // scheme they ask for; false when it has anything else than plain features, or
 // the schemes differ among its queries (some only for dark, some for all).
+// Queries that depend on the iframe's own height (orientation, height,
+// aspect-ratio) are dropped so auto-height iframes cannot oscillate.
 func mediaQuery(prelude string) (query, scheme string, ok bool) {
 	ts, ok := tokens(prelude)
 	if !ok {
@@ -323,6 +352,7 @@ func mediaQuery(prelude string) (query, scheme string, ok bool) {
 		q = trimS(q)
 		var b strings.Builder
 		qs := ""
+		dropQuery := false
 		for i := 0; i < len(q); i++ {
 			t := q[i]
 			switch {
@@ -330,6 +360,10 @@ func mediaQuery(prelude string) (query, scheme string, ok bool) {
 				t.Type == scanner.TokenDimension, t.Type == scanner.TokenS, isChar(t, "(),:/"):
 			default:
 				return "", "", false
+			}
+			if isViewportHeightFeature(q[i:]) {
+				dropQuery = true
+				continue
 			}
 			if s, n := schemeFeature(q[i:]); n > 0 {
 				qs = s
@@ -339,12 +373,18 @@ func mediaQuery(prelude string) (query, scheme string, ok bool) {
 			}
 			b.WriteString(t.Value)
 		}
+		if dropQuery {
+			continue
+		}
 		if first {
 			scheme, first = qs, false
 		} else if qs != scheme {
 			return "", "", false
 		}
 		queries = append(queries, b.String())
+	}
+	if len(queries) == 0 {
+		return "", "", false
 	}
 	return strings.Join(queries, ","), scheme, true
 }

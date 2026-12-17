@@ -387,6 +387,12 @@ func TestSanitizeStyleTokens(t *testing.T) {
 	assert.Equal(t, "@media (min-width:0px) and (max-width:600px){#godwit-body.godwit-light .a{color:red;}\n}\n",
 		css(t, `@media (prefers-color-scheme: light) and (max-width: 600px) { .a { color: red } }`))
 	assert.Equal(t, "", css(t, `@media (prefers-color-scheme: dark), print { .a { color: red } }`), "a scheme for some of the queries only")
+	// Viewport-height/orientation media queries oscillate inside auto-height iframes and are dropped.
+	assert.Equal(t, "", css(t, `@media screen and (max-width: 767px) and (orientation: landscape) { .table_container { width: 360px !important } }`))
+	assert.Equal(t, "", css(t, `@media (max-height: 500px) { .a { color: red } }`))
+	assert.Equal(t, "", css(t, `@media (min-aspect-ratio: 1/1) { .a { color: red } }`))
+	assert.Equal(t, "@media (max-width:600px){#godwit-body .a{color:red;}\n}\n",
+		css(t, `@media (max-width: 600px), (orientation: landscape) { .a { color: red } }`))
 	assert.Equal(t, "", css(t, `@media url(x) { .a { color: red } }`))
 	assert.Equal(t, "", css(t, `@media (prefers-color-scheme: dark) { @media screen { .a { color: red } } }`), "no nesting")
 	// nothing unsafe: functions, urls, text that could end the <style>

@@ -553,6 +553,7 @@ function attach(
   let last = -1;
   let echo = 0; // the iframe's last change made by the page
   let changed = true; // the content changed since then
+  const seen = new Set<number>(); // heights visited since the last real content/width change
   let queued = 0;
   const layout = bodyLayout(binding, wrap, () => current() && frame.contentDocument === doc);
   const measure = () => {
@@ -570,7 +571,9 @@ function attach(
     const px = Math.min(MAX_HEIGHT, Math.ceil(wrap.getBoundingClientRect().height + extra));
     if (px === last) return;
     if (!changed && echo !== 0 && Math.abs(px - last - echo) <= 1) return;
+    if (!changed && seen.has(px) && px < last) return;
     changed = false;
+    seen.add(px);
     echo = px - frame.getBoundingClientRect().height;
     last = px;
     frame.style.height = `${px}px`;
@@ -578,6 +581,7 @@ function attach(
   };
   const contentChanged = () => {
     changed = true;
+    seen.clear();
     schedule();
   };
   const schedule = () => {

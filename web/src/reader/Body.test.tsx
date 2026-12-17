@@ -237,6 +237,29 @@ test("height doesn't run away with viewport-sized mail (vh): it converges, bound
   expect(frame.style.height).toBe("290px");
 });
 
+test("height settles instead of flickering when iframe height flips layout between two values", async () => {
+  const { frame, doc, win } = await start(body(1, "<p>x</p>"));
+  const wrap = doc.getElementById("godwit-body") as HTMLElement;
+  const frameH = () => Number.parseFloat(frame.style.height) || 150;
+  frame.getBoundingClientRect = () => ({ width: 650, height: frameH() }) as DOMRect;
+  // Simulate `(orientation: landscape)` feedback: short height (<650) triggers narrow layout (900px),
+  // tall height (>650) triggers wide layout (500px).
+  wrap.getBoundingClientRect = () => ({ height: frameH() < 650 ? 900 : 500 }) as DOMRect;
+  const ro = observers.find((o) => o.targets.includes(wrap));
+  expect(ro).toBeDefined();
+  const resize = () => {
+    ro?.cb([], {} as ResizeObserver);
+    win.dispatchEvent(new win.Event("resize"));
+  };
+  for (let i = 0; i < 8; i++) {
+    resize();
+    flush();
+  }
+  // Must settle on the taller height (900px) in bounded calls instead of oscillating forever.
+  expect(frame.style.height).toBe("900px");
+  expect(vi.mocked(api.height).mock.calls.length).toBeLessThanOrEqual(3);
+});
+
 test("height is clamped to Go's maximum and stops growing there", async () => {
   const { frame, doc } = await start(body(1, "<p>x</p>"));
   const wrap = doc.getElementById("godwit-body") as HTMLElement;
