@@ -21,11 +21,12 @@ import {
   X,
 } from 'lucide-react';
 import { mobileBridge } from '../lib/bridge';
-import { avatarColor, formatBytes, formatRelativeDate, getInitials, parseSenderName } from '../lib/format';
+import { formatBytes, formatRelativeDate, parseSenderName } from '../lib/format';
 import { buildMobileEmailSrcDoc } from '../lib/htmlSanitizer';
 import { rpc } from '../lib/rpc';
 import { useSwipeBack } from '../lib/useSwipeBack';
 import { useApp } from '../state/AppContext';
+import { SenderAvatar } from './SenderAvatar';
 import type { AppliedLabel, AttachmentInfo, Message, Thread } from '../types/godwit';
 
 const EmailBodyFrame = React.memo<{
@@ -734,13 +735,13 @@ export const MessageReader: React.FC = () => {
                       onClick={() => void toggleExpandMessage(summary.ID)}
                       className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left"
                     >
-                      <div
-                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white ${avatarColor(
-                          sender.email || sender.name,
-                        )}`}
-                      >
-                        {getInitials(sender.name)}
-                      </div>
+                      <SenderAvatar
+                        name={sender.name}
+                        addr={summary.From}
+                        msgId={summary.ID}
+                        skipRemote={Boolean(full?.InJunk) || summary.Security?.Status === 'danger'}
+                        sizeClass="h-8 w-8 text-xs"
+                      />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate text-[13px] font-semibold">{sender.name}</span>

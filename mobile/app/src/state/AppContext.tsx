@@ -136,6 +136,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   mailboxRef.current = mailbox;
   const nextCursorRef = useRef<string>(nextCursor);
   nextCursorRef.current = nextCursor;
+  const threadsRef = useRef<ThreadSummary[]>(threads);
+  threadsRef.current = threads;
+  const loadedMailboxKeyRef = useRef<string>('');
 
   const metadataInFlightRef = useRef(false);
   const metadataDirtyRef = useRef(false);
@@ -316,20 +319,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         let view: MailView = { Unified: 'inbox' };
+        let mbKey = 'unified:inbox';
         if (activeMailbox.kind === 'unified') {
           view = { Unified: activeMailbox.unified };
+          mbKey = `unified:${activeMailbox.unified}`;
         } else if (activeMailbox.kind === 'folder') {
           view = { FolderID: activeMailbox.folderId };
+          mbKey = `folder:${activeMailbox.folderId}`;
         } else if (activeMailbox.kind === 'label') {
           view = { LabelID: activeMailbox.labelId };
+          mbKey = `label:${activeMailbox.labelId}`;
         }
 
-        const page = await rpc.listThreads(view, runAppend ? nextCursorRef.current : '', 25);
+        const isAppend = runAppend;
+        const preserveCount =
+          !isAppend && loadedMailboxKeyRef.current === mbKey && threadsRef.current.length > 25
+            ? Math.min(200, threadsRef.current.length)
+            : 25;
+        const page = await rpc.listThreads(
+          view,
+          isAppend ? nextCursorRef.current : '',
+          isAppend ? 25 : preserveCount,
+        );
         const items = page?.Items ?? [];
         const cursor = page?.NextCursor ?? '';
+        loadedMailboxKeyRef.current = mbKey;
         nextCursorRef.current = cursor;
         setThreads((prev) => {
-          if (!runAppend) return items;
+          if (!isAppend) return items;
           const seen = new Set(prev.map((item) => item.ID));
           const unique = items.filter((item) => !seen.has(item.ID));
           return unique.length > 0 ? [...prev, ...unique] : prev;

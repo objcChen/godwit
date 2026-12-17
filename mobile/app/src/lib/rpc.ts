@@ -353,6 +353,21 @@ export class GodwitRpcClient {
     return `${this.getBaseUrl()}/media/attachment?${qs.toString()}`;
   }
 
+  buildAvatarUrl(params: { addr?: string; msgId?: number }): string {
+    if (!this.conn || this.conn.mode === 'mock') {
+      return '';
+    }
+    const qs = new URLSearchParams({ token: this.conn.token });
+    if (params.msgId && params.msgId > 0) {
+      qs.set('msg', String(params.msgId));
+    } else if (params.addr && params.addr.trim()) {
+      qs.set('addr', params.addr.trim());
+    } else {
+      return '';
+    }
+    return `${this.getBaseUrl()}/media/avatar?${qs.toString()}`;
+  }
+
   async uploadFile(file: File): Promise<UploadResult> {
     const conn = await this.ensureConnected();
     if (conn.mode === 'mock') {

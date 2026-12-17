@@ -186,6 +186,15 @@ func (s *Service) SenderAvatar(ctx context.Context, messageID int64, allowRemote
 // first (even with zero received messages), else SenderAvatar on the newest
 // received message across that component.
 func (s *Service) ContactAvatar(ctx context.Context, addr string) (Avatar, error) {
+	return s.contactAvatar(ctx, addr, false)
+}
+
+// ContactAvatarAllowRemote is ContactAvatar with remote image loading explicitly allowed.
+func (s *Service) ContactAvatarAllowRemote(ctx context.Context, addr string) (Avatar, error) {
+	return s.contactAvatar(ctx, addr, true)
+}
+
+func (s *Service) contactAvatar(ctx context.Context, addr string, allowRemote bool) (Avatar, error) {
 	ctx, end, err := s.begin(ctx, 0)
 	if err != nil {
 		return Avatar{}, err
@@ -232,7 +241,7 @@ func (s *Service) ContactAvatar(ctx context.Context, addr string) (Avatar, error
 	if err != nil || len(rows.Values) == 0 {
 		return Avatar{}, err
 	}
-	return s.SenderAvatar(ctx, store.Int(rows.Values[0][0]), false)
+	return s.SenderAvatar(ctx, store.Int(rows.Values[0][0]), allowRemote)
 }
 
 // ContactAvatars is ContactAvatar for each of addrs, in their order: the

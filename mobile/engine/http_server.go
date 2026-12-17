@@ -82,6 +82,7 @@ type httpServer struct {
 	cacheDir   string
 	uiCtx      context.Context
 	oauth      *oauthTracker
+	avatarSem  chan struct{}
 }
 
 func newHTTPServer(e *Engine, svc *core.Service, uiCtx context.Context, token, cacheDir string, oauth *oauthTracker) (*httpServer, error) {
@@ -98,6 +99,7 @@ func newHTTPServer(e *Engine, svc *core.Service, uiCtx context.Context, token, c
 		cacheDir:   cacheDir,
 		uiCtx:      uiCtx,
 		oauth:      oauth,
+		avatarSem:  make(chan struct{}, 6),
 	}, nil
 }
 
@@ -107,6 +109,7 @@ func (h *httpServer) handler() http.Handler {
 	mux.HandleFunc("/rpc", h.handleRPC)
 	mux.HandleFunc("/rpc/stream", h.handleRPCStream)
 	mux.HandleFunc("/media/image", h.handleMediaImage)
+	mux.HandleFunc("/media/avatar", h.handleMediaAvatar)
 	mux.HandleFunc("/media/attachment", h.handleMediaAttachment)
 	mux.HandleFunc("/media/upload", h.handleMediaUpload)
 	mux.HandleFunc("/oauth/callback", h.handleOAuthCallback)
@@ -701,6 +704,69 @@ func (h *httpServer) handleMediaImage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, f)
+	}
+}
+
+func (h *httpServer) handleMediaAvatar(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.authorize(r, true) {
+		writeUnauthorized(w)
+		return
+	}
+	msgStr := strings.TrimSpace(r.URL.Query().Get("msg"))
+	addr := strings.TrimSpace(r.URL.Query().Get("addr"))
+	if msgStr == "" && addr == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing msg or addr parameter"})
+		return
+	}
+
+	reqCtx, stopReq := h.requestContext(r)
+	defer stopReq()
+	callCtx, cancel := context.WithTimeout(reqCtx, 8*time.Second)
+	defer cancel()
+
+	select {
+	case h.avatarSem <- struct{}{}:
+		defer func() { <-h.avatarSem }()
+	case <-callCtx.Done():
+		http.Error(w, "request cancelled", http.StatusRequestTimeout)
+		return
+	}
+
+	var av core.Avatar
+	var err error
+	if msgStr != "" {
+		msgID, perr := strconv.ParseInt(msgStr, 10, 64)
+		if perr != nil || msgID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid msg parameter"})
+			return
+		}
+		av, err = h.svc.SenderAvatar(callCtx, msgID, true)
+	} else {
+		av, err = h.svc.ContactAvatarAllowRemote(callCtx, addr)
+	}
+	if err != nil {
+		w.Header().Set("Cache-Control", "private, max-age=300")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if len(av.Data) == 0 {
+		w.Header().Set("Cache-Control", "private, max-age=1800")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", imageContentType(av.Format, av.Data))
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(av.Data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(av.Data)
 	}
 }
 

@@ -16,9 +16,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { avatarColor, getInitials } from '../lib/format';
 import { useSwipeBack } from '../lib/useSwipeBack';
 import { useApp, type ActiveMailbox } from '../state/AppContext';
+import { SenderAvatar } from './SenderAvatar';
 import type { Account, Folder } from '../types/godwit';
 
 const GodwitMark: React.FC<{ className?: string }> = ({ className = 'w-6 h-6' }) => (
@@ -326,13 +326,12 @@ export const Drawer: React.FC = () => {
                           onClick={() => openAccountInbox(acc)}
                           className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left"
                         >
-                          <span
-                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white ${avatarColor(
-                              acc.Email,
-                            )}`}
-                          >
-                            {getInitials(acc.Alias || acc.Email)}
-                          </span>
+                          <SenderAvatar
+                            name={acc.Alias || acc.Email}
+                            addr={acc.Email}
+                            sizeClass="h-6 w-6 text-[11px]"
+                            className="rounded-lg"
+                          />
                           <span className="min-w-0 flex-1">
                             <span className={`block truncate text-[13px] leading-tight ${inboxActive ? 'font-semibold' : 'font-medium'}`}>
                               {acc.Email}

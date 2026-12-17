@@ -19,9 +19,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { avatarColor, formatRelativeDate, getInitials, parseSenderName } from '../lib/format';
+import { formatRelativeDate, parseSenderName } from '../lib/format';
 import { rpc } from '../lib/rpc';
 import { useApp } from '../state/AppContext';
+import { SenderAvatar } from './SenderAvatar';
 import type { Locale } from '../lib/i18n';
 import type { ThreadSummary } from '../types/godwit';
 
@@ -29,6 +30,7 @@ interface ThreadRowProps {
   thread: ThreadSummary;
   selected: boolean;
   selectionMode: boolean;
+  isJunkFolder: boolean;
   locale: Locale;
   starLabel: string;
   unstarLabel: string;
@@ -42,6 +44,7 @@ const ThreadRow = React.memo<ThreadRowProps>(
     thread: th,
     selected,
     selectionMode,
+    isJunkFolder,
     locale,
     starLabel,
     unstarLabel,
@@ -60,16 +63,25 @@ const ThreadRow = React.memo<ThreadRowProps>(
           selected ? 'bg-brand/10' : 'hover:bg-muted/50 active:bg-muted'
         }`}
       >
-        {/* Avatar / Multi-select checkbox */}
+        {/* Avatar / Multi-select checkbox (mirrors macOS kit.AvatarImage) */}
         <button
           type="button"
           onClick={(e) => onSelect(th.ID, e)}
-          className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white transition ${
-            selected ? 'bg-brand' : avatarColor(sender.email || sender.name)
-          }`}
+          className="mt-0.5 shrink-0 rounded-xl transition active:scale-95"
           aria-label={selected ? 'Deselect thread' : 'Select thread'}
         >
-          {selected ? <Check className="w-5 h-5" /> : getInitials(sender.name)}
+          {selected ? (
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand text-white">
+              <Check className="w-5 h-5" />
+            </span>
+          ) : (
+            <SenderAvatar
+              name={sender.name}
+              addr={th.From}
+              skipRemote={isJunkFolder || securityStatus === 'danger'}
+              sizeClass="h-10 w-10 text-sm"
+            />
+          )}
         </button>
 
         {/* Content */}
@@ -715,6 +727,7 @@ export const MailList: React.FC = () => {
                 thread={th}
                 selected={selectedIds.has(th.ID)}
                 selectionMode={selectionMode}
+                isJunkFolder={mailbox.kind === 'folder' && mailbox.role === 'junk'}
                 locale={locale}
                 starLabel={starLabel}
                 unstarLabel={unstarLabel}

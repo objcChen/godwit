@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { rpc } from './lib/rpc';
 
 describe('Godwit Mobile App', () => {
   it('renders unified inbox threads and opens message reader with AI bar', async () => {
@@ -111,5 +112,67 @@ describe('Godwit Mobile App', () => {
     fireEvent.click(screen.getByText('通用、签名与通知'));
     expect(await screen.findByText('启用后台定时同步')).toBeInTheDocument();
     expect(screen.getByText('Work Default')).toBeInTheDocument();
+  });
+
+  it('appends next page threads on pull-up pagination without replacing page 1 and shows end hint', async () => {
+    const now = new Date().toISOString();
+    const listSpy = vi.spyOn(rpc, 'listThreads').mockImplementation(async (_view, cursor = '') => {
+      if (!cursor) {
+        return {
+          Items: [
+            {
+              ID: 9101,
+              AccountID: 1,
+              Subject: 'Page One Thread Subject',
+              Snippet: 'First page snippet',
+              From: 'Alice <alice@example.com>',
+              Count: 1,
+              Unread: 1,
+              Flagged: 0,
+              LastDate: now,
+              HasAttachments: false,
+            },
+          ],
+          NextCursor: 'cursor-page-2',
+        };
+      }
+      return {
+        Items: [
+          {
+            ID: 9102,
+            AccountID: 1,
+            Subject: 'Page Two Thread Subject',
+            Snippet: 'Second page snippet',
+            From: 'Bob <bob@example.com>',
+            Count: 1,
+            Unread: 0,
+            Flagged: 0,
+            LastDate: now,
+            HasAttachments: false,
+          },
+        ],
+        NextCursor: '',
+      };
+    });
+
+    try {
+      render(<App />);
+      expect(await screen.findByText('Page One Thread Subject')).toBeInTheDocument();
+      expect(screen.getByText('上拉加载更多')).toBeInTheDocument();
+
+      // Simulate scrolling near bottom to load page 2
+      const scrollEl = screen.getByText('Page One Thread Subject').closest('.overflow-y-auto') as HTMLDivElement;
+      Object.defineProperty(scrollEl, 'scrollHeight', { value: 1200, configurable: true });
+      Object.defineProperty(scrollEl, 'clientHeight', { value: 600, configurable: true });
+      Object.defineProperty(scrollEl, 'scrollTop', { value: 560, configurable: true, writable: true });
+      fireEvent.scroll(scrollEl);
+
+      // Both page 1 and page 2 must be present (page 2 appended, NOT replacing page 1!)
+      expect(await screen.findByText('Page Two Thread Subject')).toBeInTheDocument();
+      expect(screen.getByText('Page One Thread Subject')).toBeInTheDocument();
+      expect(await screen.findByText('没有更多邮件了')).toBeInTheDocument();
+    } finally {
+      listSpy.mockRestore();
+    }
   });
 });
