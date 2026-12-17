@@ -154,24 +154,66 @@ export const MailList: React.FC = () => {
   const [pulling, setPulling] = useState(false);
 
   const listScrollRef = useRef<HTMLDivElement>(null);
-  const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
   const pullDistanceRef = useRef(0);
-  const pullGestureRef = useRef({ startX: 0, startY: 0, active: false, locked: false });
+  const pullGestureRef = useRef({
+    startX: 0,
+    startY: 0,
+    active: false,
+    locked: false,
+    startedAtBottom: false,
+    pullUpDist: 0,
+  });
+  const lastScrollTopRef = useRef(0);
+  const lastRequestedCursorRef = useRef('');
+  const lastLoadDoneAtRef = useRef(0);
+  const wasLoadingRef = useRef(false);
 
   const PULL_THRESHOLD = 54;
   const PULL_MAX = 88;
 
+  // Reset pagination tracking whenever the active mailbox changes.
+  useEffect(() => {
+    lastScrollTopRef.current = 0;
+    lastRequestedCursorRef.current = '';
+    lastLoadDoneAtRef.current = 0;
+  }, [mailbox]);
+
+  // Track completion timestamp of each load so scroll inertia cannot chain-load multiple pages.
+  useEffect(() => {
+    if (wasLoadingRef.current && !loadingThreads) {
+      lastLoadDoneAtRef.current = Date.now();
+    }
+    wasLoadingRef.current = loadingThreads;
+  }, [loadingThreads]);
+
+  const requestNextPage = useCallback(() => {
+    if (mailbox.kind === 'drafts' || mailbox.kind === 'outbox') return;
+    if (!nextCursor || loadingThreads) return;
+    if (lastRequestedCursorRef.current === nextCursor) return;
+    const now = Date.now();
+    if (now - lastLoadDoneAtRef.current < 650) return;
+    lastRequestedCursorRef.current = nextCursor;
+    lastLoadDoneAtRef.current = now;
+    void refreshThreads(true);
+  }, [mailbox.kind, nextCursor, loadingThreads, refreshThreads]);
+
   const handleTouchStart = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
-      if (selectedIds.size > 0 || syncing || e.touches.length !== 1) return;
-      const scrollTop = listScrollRef.current?.scrollTop ?? 0;
-      if (scrollTop > 0) return;
+      if (selectedIds.size > 0 || e.touches.length !== 1) return;
+      const el = listScrollRef.current;
+      const scrollTop = el?.scrollTop ?? 0;
+      const remaining = el ? el.scrollHeight - el.scrollTop - el.clientHeight : 999;
+      const atTop = scrollTop <= 0 && !syncing;
+      const atBottom = remaining <= 24;
+      if (!atTop && !atBottom) return;
       const touch = e.touches[0];
       pullGestureRef.current = {
         startX: touch.clientX,
         startY: touch.clientY,
         active: true,
         locked: false,
+        startedAtBottom: atBottom,
+        pullUpDist: 0,
       };
     },
     [selectedIds.size, syncing],
@@ -180,17 +222,29 @@ export const MailList: React.FC = () => {
   const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     const g = pullGestureRef.current;
     if (!g.active || e.touches.length !== 1) return;
-    if ((listScrollRef.current?.scrollTop ?? 0) > 0) {
-      g.active = false;
-      g.locked = false;
-      pullDistanceRef.current = 0;
-      setPulling(false);
-      setPullDistance(0);
-      return;
-    }
     const touch = e.touches[0];
     const dx = touch.clientX - g.startX;
     const dy = touch.clientY - g.startY;
+
+    // Pull-up at bottom (handles short filtered lists or deliberate pull-up after cooldown)
+    if (dy < 0 && g.startedAtBottom && !g.locked) {
+      if (Math.abs(dy) > Math.abs(dx) * 1.2) {
+        g.pullUpDist = Math.max(g.pullUpDist, -dy);
+      }
+      return;
+    }
+
+    if ((listScrollRef.current?.scrollTop ?? 0) > 0 || syncing) {
+      if (g.locked) {
+        g.locked = false;
+        pullDistanceRef.current = 0;
+        setPulling(false);
+        setPullDistance(0);
+      }
+      if (!g.startedAtBottom) g.active = false;
+      return;
+    }
+
     if (!g.locked) {
       if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
       if (dy <= 0 || Math.abs(dx) > dy * 0.85) {
@@ -203,55 +257,41 @@ export const MailList: React.FC = () => {
     const nextDist = Math.min(PULL_MAX, Math.max(0, Math.round(dy * 0.48)));
     pullDistanceRef.current = nextDist;
     setPullDistance(nextDist);
-  }, []);
+  }, [syncing]);
 
   const finishPullGesture = useCallback(() => {
     const g = pullGestureRef.current;
     if (!g.active) return;
     const shouldRefresh = g.locked && pullDistanceRef.current >= PULL_THRESHOLD && !syncing;
+    const shouldPullUpLoad = !g.locked && g.startedAtBottom && g.pullUpDist >= 32;
     g.active = false;
     g.locked = false;
+    g.startedAtBottom = false;
+    g.pullUpDist = 0;
     pullDistanceRef.current = 0;
     setPulling(false);
     setPullDistance(0);
     if (shouldRefresh) {
       void triggerSync();
+    } else if (shouldPullUpLoad) {
+      requestNextPage();
     }
-  }, [syncing, triggerSync]);
-
-  const triggerLoadMore = useCallback(() => {
-    if (!nextCursor || loadingThreads) return;
-    void refreshThreads(true);
-  }, [nextCursor, loadingThreads, refreshThreads]);
-
-  useEffect(() => {
-    if (mailbox.kind === 'drafts' || mailbox.kind === 'outbox') return;
-    if (!nextCursor || loadingThreads) return;
-    const sentinel = loadMoreSentinelRef.current;
-    const root = listScrollRef.current;
-    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          triggerLoadMore();
-        }
-      },
-      { root, rootMargin: '260px 0px' },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [mailbox.kind, nextCursor, loadingThreads, triggerLoadMore]);
+  }, [syncing, triggerSync, requestNextPage]);
 
   const handleListScroll = useCallback(() => {
-    if (mailbox.kind === 'drafts' || mailbox.kind === 'outbox') return;
-    if (!nextCursor || loadingThreads) return;
     const el = listScrollRef.current;
     if (!el) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 280) {
-      triggerLoadMore();
+    const prevTop = lastScrollTopRef.current;
+    const currTop = el.scrollTop;
+    lastScrollTopRef.current = currTop;
+
+    // Only trigger next page on deliberate downward scroll near the bottom (single page at a time).
+    if (currTop <= prevTop || currTop < 24) return;
+    const remaining = el.scrollHeight - currTop - el.clientHeight;
+    if (remaining <= 72) {
+      requestNextPage();
     }
-  }, [mailbox.kind, nextCursor, loadingThreads, triggerLoadMore]);
+  }, [requestNextPage]);
 
   const selectionMode = selectedIds.size > 0;
 
@@ -684,14 +724,20 @@ export const MailList: React.FC = () => {
               />
             ))}
 
-            {nextCursor && (
-              <div
-                ref={loadMoreSentinelRef}
-                className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingThreads ? 'animate-spin text-brand' : 'opacity-60'}`} />
-                <span>{loadingThreads ? t('loading') : t('loadMore')}</span>
+            {nextCursor ? (
+              <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                {loadingThreads && <RefreshCw className="w-3.5 h-3.5 animate-spin text-brand" />}
+                <span>{loadingThreads ? t('loading') : t('pullUpToLoadMore')}</span>
               </div>
+            ) : (
+              !loadingThreads &&
+              visibleThreads.length > 0 && (
+                <div className="flex items-center justify-center gap-2 py-5 text-xs text-muted-foreground/75">
+                  <span className="h-px w-8 bg-border" />
+                  <span>{t('noMoreMessages')}</span>
+                  <span className="h-px w-8 bg-border" />
+                </div>
+              )
             )}
           </>
         )}

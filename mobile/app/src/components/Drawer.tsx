@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ChevronDown,
@@ -50,6 +50,9 @@ export const Drawer: React.FC = () => {
   const {
     drawerOpen,
     setDrawerOpen,
+    activeTab,
+    activeThreadId,
+    composeRequest,
     accounts,
     foldersByAccount,
     labels,
@@ -64,13 +67,115 @@ export const Drawer: React.FC = () => {
 
   // Folders per account default collapsed so all email accounts are immediately visible right under Unified Inbox.
   const [expandedAccounts, setExpandedAccounts] = useState<Record<number, boolean>>({});
+  const [openDragX, setOpenDragX] = useState(0);
+  const [openDragging, setOpenDragging] = useState(false);
+
+  const openGestureRef = useRef({
+    active: false,
+    locked: false,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    lastX: 0,
+  });
+
+  const drawerWidth =
+    typeof window !== 'undefined' ? Math.min(330, Math.round(window.innerWidth * 0.84)) : 320;
+
+  const canSwipeOpen = !drawerOpen && activeTab === 'mail' && !activeThreadId && !composeRequest;
+
+  useEffect(() => {
+    if (!canSwipeOpen) {
+      openGestureRef.current.active = false;
+      openGestureRef.current.locked = false;
+      setOpenDragging(false);
+      setOpenDragX(0);
+      return;
+    }
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [role="dialog"]')) return;
+      const touch = e.touches[0];
+      openGestureRef.current = {
+        active: true,
+        locked: false,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startTime: Date.now(),
+        lastX: 0,
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const g = openGestureRef.current;
+      if (!g.active || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const dx = touch.clientX - g.startX;
+      const dy = touch.clientY - g.startY;
+      if (!g.locked) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (dx <= 0 || Math.abs(dy) * 1.4 > dx) {
+          g.active = false;
+          return;
+        }
+        g.locked = true;
+        setOpenDragging(true);
+      }
+      const clamped = Math.max(0, Math.min(drawerWidth, dx));
+      g.lastX = clamped;
+      setOpenDragX(clamped);
+    };
+
+    const finishOpenDrag = () => {
+      const g = openGestureRef.current;
+      if (!g.active) return;
+      const wasLocked = g.locked;
+      const dist = g.lastX;
+      const elapsed = Math.max(1, Date.now() - g.startTime);
+      const velocity = dist / elapsed;
+      g.active = false;
+      g.locked = false;
+      setOpenDragging(false);
+      setOpenDragX(0);
+      if (wasLocked && (dist >= drawerWidth * 0.3 || (velocity > 0.35 && dist > 36))) {
+        setDrawerOpen(true);
+      }
+    };
+
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', finishOpenDrag, { passive: true });
+    window.addEventListener('touchcancel', finishOpenDrag, { passive: true });
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', finishOpenDrag);
+      window.removeEventListener('touchcancel', finishOpenDrag);
+    };
+  }, [canSwipeOpen, drawerWidth, setDrawerOpen]);
+
   const swipeClose = useSwipeBack({
     direction: 'left',
     onBack: () => setDrawerOpen(false),
     enabled: drawerOpen,
   });
 
-  if (!drawerOpen) return null;
+  if (!drawerOpen && openDragX <= 0) return null;
+
+  const isPeeking = !drawerOpen && openDragX > 0;
+  const translateX = isPeeking
+    ? openDragX - drawerWidth
+    : swipeClose.offsetX < 0
+      ? swipeClose.offsetX
+      : 0;
+  const isDragging = openDragging || swipeClose.dragging;
+  const backdropOpacity = isPeeking
+    ? Math.max(0, Math.min(1, openDragX / drawerWidth))
+    : swipeClose.offsetX < 0
+      ? Math.max(0, Math.min(1, 1 + swipeClose.offsetX / drawerWidth))
+      : 1;
 
   const totalInboxUnread = Object.values(foldersByAccount)
     .flat()
@@ -130,19 +235,19 @@ export const Drawer: React.FC = () => {
   return (
     <div className="fixed inset-0 z-50 flex" role="dialog" aria-modal="true" aria-label="Mailbox navigation">
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity"
+        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+        style={{
+          opacity: backdropOpacity,
+          transition: isDragging ? 'none' : 'opacity 180ms ease-out',
+        }}
         onClick={() => setDrawerOpen(false)}
       />
       <aside
         {...swipeClose.bind}
-        style={
-          swipeClose.offsetX < 0
-            ? {
-                transform: `translate3d(${swipeClose.offsetX}px, 0, 0)`,
-                transition: swipeClose.dragging ? 'none' : 'transform 180ms ease-out',
-              }
-            : undefined
-        }
+        style={{
+          transform: `translate3d(${translateX}px, 0, 0)`,
+          transition: isDragging ? 'none' : 'transform 200ms ease-out',
+        }}
         className="relative z-10 flex h-full w-[84vw] max-w-[330px] flex-col bg-card text-card-foreground shadow-2xl pt-safe pb-safe"
       >
         {/* Header */}

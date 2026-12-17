@@ -324,7 +324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           view = { LabelID: activeMailbox.labelId };
         }
 
-        const page = await rpc.listThreads(view, runAppend ? nextCursorRef.current : '', 40);
+        const page = await rpc.listThreads(view, runAppend ? nextCursorRef.current : '', 25);
         const items = page?.Items ?? [];
         const cursor = page?.NextCursor ?? '';
         nextCursorRef.current = cursor;
