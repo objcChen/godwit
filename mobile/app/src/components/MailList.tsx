@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowDown,
   Check,
   CheckCheck,
   CheckSquare,
@@ -149,9 +150,74 @@ export const MailList: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [showMoveSheet, setShowMoveSheet] = useState(false);
   const [showLabelSheet, setShowLabelSheet] = useState(false);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [pulling, setPulling] = useState(false);
 
   const listScrollRef = useRef<HTMLDivElement>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+  const pullDistanceRef = useRef(0);
+  const pullGestureRef = useRef({ startX: 0, startY: 0, active: false, locked: false });
+
+  const PULL_THRESHOLD = 54;
+  const PULL_MAX = 88;
+
+  const handleTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (selectedIds.size > 0 || syncing || e.touches.length !== 1) return;
+      const scrollTop = listScrollRef.current?.scrollTop ?? 0;
+      if (scrollTop > 0) return;
+      const touch = e.touches[0];
+      pullGestureRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        active: true,
+        locked: false,
+      };
+    },
+    [selectedIds.size, syncing],
+  );
+
+  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const g = pullGestureRef.current;
+    if (!g.active || e.touches.length !== 1) return;
+    if ((listScrollRef.current?.scrollTop ?? 0) > 0) {
+      g.active = false;
+      g.locked = false;
+      pullDistanceRef.current = 0;
+      setPulling(false);
+      setPullDistance(0);
+      return;
+    }
+    const touch = e.touches[0];
+    const dx = touch.clientX - g.startX;
+    const dy = touch.clientY - g.startY;
+    if (!g.locked) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (dy <= 0 || Math.abs(dx) > dy * 0.85) {
+        g.active = false;
+        return;
+      }
+      g.locked = true;
+      setPulling(true);
+    }
+    const nextDist = Math.min(PULL_MAX, Math.max(0, Math.round(dy * 0.48)));
+    pullDistanceRef.current = nextDist;
+    setPullDistance(nextDist);
+  }, []);
+
+  const finishPullGesture = useCallback(() => {
+    const g = pullGestureRef.current;
+    if (!g.active) return;
+    const shouldRefresh = g.locked && pullDistanceRef.current >= PULL_THRESHOLD && !syncing;
+    g.active = false;
+    g.locked = false;
+    pullDistanceRef.current = 0;
+    setPulling(false);
+    setPullDistance(0);
+    if (shouldRefresh) {
+      void triggerSync();
+    }
+  }, [syncing, triggerSync]);
 
   const triggerLoadMore = useCallback(() => {
     if (!nextCursor || loadingThreads) return;
@@ -454,27 +520,55 @@ export const MailList: React.FC = () => {
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => void triggerSync()}
-                disabled={syncing}
-                className="rounded-xl p-2 text-muted-foreground hover:bg-muted disabled:opacity-50"
-                aria-label={t('syncNow')}
-                title={t('syncNow')}
-              >
-                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin text-brand' : ''}`} />
-              </button>
             </div>
           </div>
         </header>
       )}
 
-      {/* List Body */}
+      {/* List Body (supports pull-to-refresh at top and auto-load at bottom) */}
       <div
         ref={listScrollRef}
         onScroll={handleListScroll}
-        className="flex-1 overflow-y-auto divide-y divide-border pb-20"
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={finishPullGesture}
+        onTouchCancel={finishPullGesture}
+        style={{ overscrollBehaviorY: 'contain' }}
+        className="flex-1 overflow-y-auto pb-20"
       >
+        {/* Pull-to-refresh indicator */}
+        <div
+          aria-live="polite"
+          className="flex items-center justify-center overflow-hidden text-xs text-muted-foreground select-none"
+          style={{
+            height: `${syncing ? 44 : pullDistance}px`,
+            opacity: syncing ? 1 : Math.min(1, pullDistance / (PULL_THRESHOLD * 0.75)),
+            transition: pulling ? 'none' : 'height 180ms ease-out, opacity 180ms ease-out',
+          }}
+        >
+          {(syncing || pullDistance > 4) && (
+            <div className="flex items-center gap-1.5">
+              {syncing ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-brand" />
+              ) : (
+                <ArrowDown
+                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                    pullDistance >= PULL_THRESHOLD ? 'rotate-180 text-brand' : ''
+                  }`}
+                />
+              )}
+              <span className={pullDistance >= PULL_THRESHOLD || syncing ? 'font-medium text-brand' : ''}>
+                {syncing
+                  ? t('syncing')
+                  : pullDistance >= PULL_THRESHOLD
+                    ? t('releaseToRefresh')
+                    : t('pullToRefresh')}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="divide-y divide-border">
         {/* Drafts view */}
         {mailbox.kind === 'drafts' && (
           drafts.length === 0 ? (
@@ -601,6 +695,7 @@ export const MailList: React.FC = () => {
             )}
           </>
         )}
+        </div>
       </div>
 
       {/* Move Folder Sheet */}
