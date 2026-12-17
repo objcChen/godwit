@@ -15,6 +15,7 @@ import {
 import { mobileBridge } from '../../lib/bridge';
 import { rpc } from '../../lib/rpc';
 import { useApp } from '../../state/AppContext';
+import { AccountAvatar } from '../AccountAvatar';
 import type { AccountImportPreview, CheckReport } from '../../types/godwit';
 
 export const AccountsSettings: React.FC = () => {
@@ -220,26 +221,29 @@ export const AccountsSettings: React.FC = () => {
         {accounts.map((acc, idx) => (
           <div key={acc.ID} className="rounded-2xl border border-border bg-card p-3.5 space-y-2">
             <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="truncate text-sm font-semibold">{acc.Name || acc.Email}</span>
-                  {acc.IsDefault && (
-                    <span className="rounded-md bg-brand/15 px-1.5 py-0.5 text-[10px] font-semibold text-brand">
-                      {t('defaultBadge')}
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AccountAvatar account={acc} sizeClass="h-8 w-8 text-xs mt-0.5" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-semibold">{acc.Name || acc.Email}</span>
+                    {acc.IsDefault && (
+                      <span className="rounded-md bg-brand/15 px-1.5 py-0.5 text-[10px] font-semibold text-brand">
+                        {t('defaultBadge')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="truncate text-xs text-muted-foreground">{acc.Email}</div>
+                  <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <span className="uppercase">{acc.Provider || 'IMAP'}</span>
+                    <span>·</span>
+                    <span className={acc.Status === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                      {acc.Status === 'ok'
+                        ? t('accountStatusOk')
+                        : acc.Status === 'reauth_required'
+                          ? t('accountStatusReauth')
+                          : t('accountStatusError')}
                     </span>
-                  )}
-                </div>
-                <div className="truncate text-xs text-muted-foreground">{acc.Email}</div>
-                <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
-                  <span className="uppercase">{acc.Provider || 'IMAP'}</span>
-                  <span>·</span>
-                  <span className={acc.Status === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
-                    {acc.Status === 'ok'
-                      ? t('accountStatusOk')
-                      : acc.Status === 'reauth_required'
-                        ? t('accountStatusReauth')
-                        : t('accountStatusError')}
-                  </span>
+                  </div>
                 </div>
               </div>
 

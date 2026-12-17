@@ -99,7 +99,7 @@ func newHTTPServer(e *Engine, svc *core.Service, uiCtx context.Context, token, c
 		cacheDir:   cacheDir,
 		uiCtx:      uiCtx,
 		oauth:      oauth,
-		avatarSem:  make(chan struct{}, 6),
+		avatarSem:  make(chan struct{}, 8),
 	}, nil
 }
 
@@ -110,6 +110,7 @@ func (h *httpServer) handler() http.Handler {
 	mux.HandleFunc("/rpc/stream", h.handleRPCStream)
 	mux.HandleFunc("/media/image", h.handleMediaImage)
 	mux.HandleFunc("/media/avatar", h.handleMediaAvatar)
+	mux.HandleFunc("/media/account-icon", h.handleMediaAccountIcon)
 	mux.HandleFunc("/media/attachment", h.handleMediaAttachment)
 	mux.HandleFunc("/media/upload", h.handleMediaUpload)
 	mux.HandleFunc("/oauth/callback", h.handleOAuthCallback)
@@ -726,7 +727,7 @@ func (h *httpServer) handleMediaAvatar(w http.ResponseWriter, r *http.Request) {
 
 	reqCtx, stopReq := h.requestContext(r)
 	defer stopReq()
-	callCtx, cancel := context.WithTimeout(reqCtx, 8*time.Second)
+	callCtx, cancel := context.WithTimeout(reqCtx, 20*time.Second)
 	defer cancel()
 
 	select {
@@ -750,8 +751,8 @@ func (h *httpServer) handleMediaAvatar(w http.ResponseWriter, r *http.Request) {
 		av, err = h.svc.ContactAvatarAllowRemote(callCtx, addr)
 	}
 	if err != nil {
-		w.Header().Set("Cache-Control", "private, max-age=300")
-		w.WriteHeader(http.StatusNotFound)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if len(av.Data) == 0 {
@@ -767,6 +768,45 @@ func (h *httpServer) handleMediaAvatar(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(av.Data)
+	}
+}
+
+func (h *httpServer) handleMediaAccountIcon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.authorize(r, true) {
+		writeUnauthorized(w)
+		return
+	}
+	idStr := strings.TrimSpace(r.URL.Query().Get("id"))
+	accID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || accID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid account id"})
+		return
+	}
+	callCtx, cancel := h.requestContext(r)
+	defer cancel()
+
+	icon, err := h.svc.AccountIcon(callCtx, accID)
+	if err != nil || len(icon.Data) == 0 {
+		w.Header().Set("Cache-Control", "private, max-age=300")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ct := strings.TrimSpace(icon.ContentType)
+	if ct == "" {
+		ct = http.DetectContentType(icon.Data)
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(icon.Data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(icon.Data)
 	}
 }
 

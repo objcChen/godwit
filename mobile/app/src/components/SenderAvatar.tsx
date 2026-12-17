@@ -2,9 +2,27 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { avatarTone, getInitials } from '../lib/format';
 import { rpc } from '../lib/rpc';
 
-// Bounded module-level cache so scrolling a long mail list never retries known missing avatars.
+// Bounded module-level cache: confirmed hits stay cached for the session, while
+// misses expire after 45s so avatars recover automatically after network/VPN changes.
 const MAX_AVATAR_CACHE = 600;
-const avatarStatusCache = new Map<string, 'ok' | 'miss'>();
+const MISS_TTL_MS = 45_000;
+
+interface CacheEntry {
+  status: 'ok' | 'miss';
+  at: number;
+}
+
+const avatarStatusCache = new Map<string, CacheEntry>();
+
+function getAvatarStatus(key: string): 'ok' | 'miss' | undefined {
+  const entry = avatarStatusCache.get(key);
+  if (!entry) return undefined;
+  if (entry.status === 'miss' && Date.now() - entry.at > MISS_TTL_MS) {
+    avatarStatusCache.delete(key);
+    return undefined;
+  }
+  return entry.status;
+}
 
 function setAvatarStatus(key: string, status: 'ok' | 'miss') {
   if (avatarStatusCache.has(key)) {
@@ -13,7 +31,7 @@ function setAvatarStatus(key: string, status: 'ok' | 'miss') {
     const oldest = avatarStatusCache.keys().next().value;
     if (oldest !== undefined) avatarStatusCache.delete(oldest);
   }
-  avatarStatusCache.set(key, status);
+  avatarStatusCache.set(key, { status, at: Date.now() });
 }
 
 export interface SenderAvatarProps {
@@ -38,13 +56,13 @@ export const SenderAvatar: React.FC<SenderAvatarProps> = React.memo(
 
     const avatarUrl = useMemo(() => {
       if (skipRemote || !cacheKey) return '';
-      if (avatarStatusCache.get(cacheKey) === 'miss') return '';
+      if (getAvatarStatus(cacheKey) === 'miss') return '';
       return rpc.buildAvatarUrl(msgId && msgId > 0 ? { msgId } : { addr });
     }, [skipRemote, cacheKey, msgId, addr]);
 
     const [imgState, setImgState] = useState<'idle' | 'ok' | 'miss'>(() => {
       if (!avatarUrl) return 'miss';
-      const cached = avatarStatusCache.get(cacheKey);
+      const cached = getAvatarStatus(cacheKey);
       return cached ?? 'idle';
     });
 
@@ -53,7 +71,7 @@ export const SenderAvatar: React.FC<SenderAvatarProps> = React.memo(
         setImgState('miss');
         return;
       }
-      const cached = avatarStatusCache.get(cacheKey);
+      const cached = getAvatarStatus(cacheKey);
       setImgState(cached ?? 'idle');
     }, [avatarUrl, cacheKey]);
 

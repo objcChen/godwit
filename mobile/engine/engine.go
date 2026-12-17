@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -116,6 +118,7 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 		SecurityMail:   true,
 		SummarizeMail:  true,
 		Keyring:        globalKeyringProxy,
+		LookupTXT:      mobileLookupTXT,
 		AppVersion:     engineVersion,
 		SystemLanguage: detectMobileSystemLanguage(),
 	})
@@ -597,4 +600,80 @@ func detectMobileSystemLanguage() string {
 		return v
 	}
 	return "zh-Hans"
+}
+
+var dohHTTPClient = &http.Client{Timeout: 2500 * time.Millisecond}
+
+// mobileLookupTXT resolves DNS TXT records (used by BIMI avatar lookup).
+// On Android, /etc/resolv.conf does not exist so Go's pure-Go net.DefaultResolver.LookupTXT
+// stalls for 5s against 127.0.0.1:53 on every domain. Use fast DNS-over-HTTPS instead.
+func mobileLookupTXT(ctx context.Context, name string) ([]string, error) {
+	if runtime.GOOS != "android" {
+		return net.DefaultResolver.LookupTXT(ctx, name)
+	}
+	name = strings.TrimSpace(strings.TrimSuffix(name, "."))
+	if name == "" {
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
+	endpoints := []string{
+		"https://cloudflare-dns.com/dns-query?name=" + url.QueryEscape(name) + "&type=TXT",
+		"https://dns.google/resolve?name=" + url.QueryEscape(name) + "&type=TXT",
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ep, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := dohHTTPClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		var payload struct {
+			Status int `json:"Status"`
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&payload)
+		_ = resp.Body.Close()
+		cancel()
+		if decErr != nil {
+			lastErr = decErr
+			continue
+		}
+		if payload.Status == 3 { // NXDOMAIN
+			return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+		}
+		var out []string
+		for _, ans := range payload.Answer {
+			if ans.Type != 16 { // TXT
+				continue
+			}
+			// DoH JSON wraps TXT chunks in quotes (e.g. "\"v=BIMI1; ...\"" or "\"part1\" \"part2\"")
+			cleaned := strings.TrimSpace(ans.Data)
+			if strings.HasPrefix(cleaned, `"`) && strings.HasSuffix(cleaned, `"`) && len(cleaned) >= 2 {
+				cleaned = strings.ReplaceAll(cleaned[1:len(cleaned)-1], `" "`, "")
+				cleaned = strings.ReplaceAll(cleaned, `\"`, `"`)
+			}
+			if cleaned != "" {
+				out = append(out, cleaned)
+			}
+		}
+		if len(out) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+		}
+		return out, nil
+	}
+	if lastErr == nil {
+		lastErr = &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}
+	return nil, lastErr
 }

@@ -158,9 +158,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.Transport.RoundTrip(req.WithContext(context.WithValue(req.Context(), schemeKey{}, req.URL.Scheme)))
 }
 
+// teredoPrefix is RFC 4380 Teredo tunneling (2001::/32), frequently returned as
+// a bogus AAAA record by ISP/GFW DNS poisoning alongside usable public IPv4s.
+var teredoPrefix = netip.MustParsePrefix("2001::/32")
+
 // resolve is host's addresses to dial, IPv4 first: a literal one as is,
 // when public; a name's answers when every one is public, or every one a
-// fake-ip one (fake).
+// fake-ip one (fake). Bogus Teredo AAAA answers (2001::/32) are skipped when
+// usable public IPv4/IPv6 answers are present, while any private/loopback/
+// non-global address still refuses the entire host.
 func resolve(ctx context.Context, host string) (addrs []netip.Addr, fake bool, err error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if ip = ip.Unmap(); !PublicIP(ip) {
@@ -172,18 +178,25 @@ func resolve(ctx context.Context, host string) (addrs []netip.Addr, fake bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	fake = len(answers) > 0
+	filtered := make([]netip.Addr, 0, len(answers))
 	for _, a := range answers {
 		a = a.Unmap()
+		if teredoPrefix.Contains(a) {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	if len(filtered) == 0 {
+		return nil, false, ErrHost
+	}
+	fake = true
+	for _, a := range filtered {
 		fake = fake && fakeIP.Contains(a)
 		if a.Is4() {
 			addrs = append([]netip.Addr{a}, addrs...)
 		} else {
 			addrs = append(addrs, a)
 		}
-	}
-	if len(addrs) == 0 {
-		return nil, false, ErrHost
 	}
 	if !fake {
 		for _, a := range addrs {

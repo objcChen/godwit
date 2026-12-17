@@ -368,6 +368,17 @@ export class GodwitRpcClient {
     return `${this.getBaseUrl()}/media/avatar?${qs.toString()}`;
   }
 
+  buildAccountIconUrl(accountId: number): string {
+    if (!this.conn || this.conn.mode === 'mock' || accountId <= 0) {
+      return '';
+    }
+    const qs = new URLSearchParams({
+      id: String(accountId),
+      token: this.conn.token,
+    });
+    return `${this.getBaseUrl()}/media/account-icon?${qs.toString()}`;
+  }
+
   async uploadFile(file: File): Promise<UploadResult> {
     const conn = await this.ensureConnected();
     if (conn.mode === 'mock') {

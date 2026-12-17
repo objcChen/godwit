@@ -365,3 +365,22 @@ func TestDialProxyDefaultPort(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSkipsTeredoPoisoning(t *testing.T) {
+	// Poisoned Teredo AAAA alongside a valid public IPv4 (e.g. substack.com on mobile TUN)
+	fakeDNS(t, map[string][]string{
+		"substack.example": {"69.171.247.32", "2001::caa0:8010"},
+		"teredo.example":   {"2001::caa0:8010"},
+		"private.example":  {"93.184.216.34", "127.0.0.1"},
+	})
+	addrs, fake, err := resolve(t.Context(), "substack.example")
+	if err != nil || fake || len(addrs) != 1 || addrs[0].String() != "69.171.247.32" {
+		t.Fatalf("substack.example: got addrs=%v fake=%v err=%v", addrs, fake, err)
+	}
+	if _, _, err := resolve(t.Context(), "teredo.example"); !errors.Is(err, ErrHost) {
+		t.Fatalf("teredo-only host should be refused, got err=%v", err)
+	}
+	if _, _, err := resolve(t.Context(), "private.example"); !errors.Is(err, ErrHost) {
+		t.Fatalf("private+public host must still be refused, got err=%v", err)
+	}
+}
