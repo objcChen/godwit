@@ -71,7 +71,7 @@ class MainActivity : BridgeActivity() {
                 sysBars.right,
                 max(sysBars.bottom, ime.bottom)
             )
-            insets
+            WindowInsetsCompat.CONSUMED
         }
         ViewCompat.requestApplyInsets(contentView)
     }

@@ -142,6 +142,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const foldersInFlightRef = useRef(false);
   const foldersDirtyRef = useRef(false);
   const threadsInFlightRef = useRef(false);
+  const appendInFlightRef = useRef(false);
   const threadsDirtyRef = useRef(false);
 
   const locale = useMemo<Locale>(() => normalizeLocale(settings?.UILanguage), [settings?.UILanguage]);
@@ -271,11 +272,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshThreads = useCallback(async (append = false) => {
-    if (!append && threadsInFlightRef.current) {
-      threadsDirtyRef.current = true;
-      return;
-    }
-    if (!append) {
+    if (append) {
+      if (appendInFlightRef.current || threadsInFlightRef.current || !nextCursorRef.current) {
+        return;
+      }
+      appendInFlightRef.current = true;
+    } else {
+      if (threadsInFlightRef.current) {
+        threadsDirtyRef.current = true;
+        return;
+      }
       threadsInFlightRef.current = true;
     }
     setLoadingThreads(true);
@@ -322,7 +328,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const items = page?.Items ?? [];
         const cursor = page?.NextCursor ?? '';
         nextCursorRef.current = cursor;
-        setThreads((prev) => (runAppend ? [...prev, ...items] : items));
+        setThreads((prev) => {
+          if (!runAppend) return items;
+          const seen = new Set(prev.map((item) => item.ID));
+          const unique = items.filter((item) => !seen.has(item.ID));
+          return unique.length > 0 ? [...prev, ...unique] : prev;
+        });
         setNextCursor(cursor);
         setEngineError(null);
         runAppend = false;
@@ -330,7 +341,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!append) {
+      if (append) {
+        appendInFlightRef.current = false;
+      } else {
         threadsInFlightRef.current = false;
       }
       setLoadingThreads(false);

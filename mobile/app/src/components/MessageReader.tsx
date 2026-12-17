@@ -6,7 +6,6 @@ import {
   ChevronUp,
   Download,
   Forward,
-  Image as ImageIcon,
   Languages,
   Loader2,
   Paperclip,
@@ -32,8 +31,9 @@ import type { AppliedLabel, AttachmentInfo, Message, Thread } from '../types/god
 const EmailBodyFrame = React.memo<{
   message: Message;
   darkMode: boolean;
-  allowRemoteImages: boolean;
-}>(({ message, darkMode, allowRemoteImages }) => {
+  translations?: Record<string, string> | null;
+  translatedText?: string | null;
+}>(({ message, darkMode, translations, translatedText }) => {
   const [height, setHeight] = useState(220);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -43,10 +43,12 @@ const EmailBodyFrame = React.memo<{
         html: message.HTML,
         text: message.Text,
         darkMode,
-        allowRemoteImages,
+        allowRemoteImages: true,
         buildImageUrl: (src) => rpc.buildImageUrl(src),
+        translations,
+        translatedText,
       }),
-    [message.HTML, message.Text, darkMode, allowRemoteImages],
+    [message.HTML, message.Text, darkMode, translations, translatedText],
   );
 
   useEffect(() => {
@@ -58,7 +60,7 @@ const EmailBodyFrame = React.memo<{
         ev.data.type === 'godwit-reader-height' &&
         typeof ev.data.height === 'number'
       ) {
-        const clamped = Math.max(120, Math.min(ev.data.height + 16, 4200));
+        const clamped = Math.max(120, Math.min(ev.data.height + 16, 24000));
         setHeight((prev) => (Math.abs(prev - clamped) > 2 ? clamped : prev));
       }
     };
@@ -76,9 +78,10 @@ const EmailBodyFrame = React.memo<{
       ref={iframeRef}
       title={`Message ${message.ID}`}
       sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+      scrolling="no"
       srcDoc={srcDoc}
       style={{ height: `${height}px` }}
-      className="w-full border-0 bg-transparent"
+      className="w-full border-0 bg-transparent overflow-hidden"
     />
   );
 });
@@ -105,14 +108,16 @@ export const MessageReader: React.FC = () => {
   const [thread, setThread] = useState<Thread | null>(null);
   const [loadedMessages, setLoadedMessages] = useState<Record<number, Message>>({});
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set());
-  const [remoteLoadedIds, setRemoteLoadedIds] = useState<Set<number>>(new Set());
+  const [expandedDetailsIds, setExpandedDetailsIds] = useState<Set<number>>(new Set());
   const [appliedLabels, setAppliedLabels] = useState<AppliedLabel[]>([]);
   const [showLabelModal, setShowLabelModal] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  // Reader AI states
+  // Reader AI states (macOS-style in-place HTML translation)
   const [summaryText, setSummaryText] = useState('');
   const [summarizing, setSummarizing] = useState(false);
+  const [translationsMap, setTranslationsMap] = useState<Record<string, string> | null>(null);
+  const [translatedSubject, setTranslatedSubject] = useState('');
   const [translationText, setTranslationText] = useState('');
   const [translating, setTranslating] = useState(false);
   const [showTranslation, setShowTranslation] = useState(false);
@@ -132,7 +137,7 @@ export const MessageReader: React.FC = () => {
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const top = scrollContainerRef.current?.scrollTop ?? 0;
-      const next = Math.min(1, Math.max(0, (top - 8) / 76));
+      const next = Math.min(1, Math.max(0, (top - 4) / 68));
       setCollapse((prev) => (Math.abs(prev - next) > 0.02 || next === 0 || next === 1 ? next : prev));
     });
   };
@@ -170,10 +175,14 @@ export const MessageReader: React.FC = () => {
     setThread(null);
     setLoadedMessages({});
     setExpandedIds(new Set());
-    setRemoteLoadedIds(new Set());
+    setExpandedDetailsIds(new Set());
     setAppliedLabels([]);
     setSummarizing(false);
     setTranslating(false);
+    setTranslationsMap(null);
+    setTranslatedSubject('');
+    setTranslationText('');
+    setShowTranslation(false);
     setCollapse(0);
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
@@ -182,8 +191,6 @@ export const MessageReader: React.FC = () => {
     const load = async () => {
       setLoading(true);
       setSummaryText('');
-      setTranslationText('');
-      setShowTranslation(false);
       try {
         const th = await rpc.getThread(activeThreadId);
         if (cancelled) return;
@@ -193,11 +200,9 @@ export const MessageReader: React.FC = () => {
         const latest = msgs[msgs.length - 1];
         if (latest) {
           setExpandedIds(new Set([latest.ID]));
-          const autoRemote = (settings?.RemoteImages || 'auto') === 'auto';
-          const full = await rpc.getMessage(latest.ID, autoRemote);
+          const full = await rpc.getMessage(latest.ID, true);
           if (!cancelled) {
             setLoadedMessages({ [latest.ID]: full });
-            if (autoRemote) setRemoteLoadedIds(new Set([latest.ID]));
           }
           // Mark unread messages read
           const unreadIds = msgs
@@ -243,23 +248,18 @@ export const MessageReader: React.FC = () => {
     next.add(msgId);
     setExpandedIds(next);
     if (!loadedMessages[msgId]) {
-      const autoRemote = (settings?.RemoteImages || 'auto') === 'auto';
-      const full = await rpc.getMessage(msgId, autoRemote);
+      const full = await rpc.getMessage(msgId, true);
       setLoadedMessages((prev) => ({ ...prev, [msgId]: full }));
-      if (autoRemote) setRemoteLoadedIds((prev) => new Set(prev).add(msgId));
     }
   };
 
-  const handleLoadRemoteImages = async (msgId: number) => {
-    const full = await rpc.getMessage(msgId, true);
-    setLoadedMessages((prev) => ({ ...prev, [msgId]: full }));
-    setRemoteLoadedIds((prev) => new Set(prev).add(msgId));
-  };
-
-  const handleTrustSender = async (from: string, msgId: number) => {
-    await rpc.trustImageSender(from);
-    await handleLoadRemoteImages(msgId);
-    showToast(t('trustSender'), 'success');
+  const toggleDetails = (msgId: number) => {
+    setExpandedDetailsIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
   };
 
   const handleArchive = async () => {
@@ -355,12 +355,13 @@ export const MessageReader: React.FC = () => {
     );
   };
 
+  const hasInlineTranslations = Boolean(translationsMap && Object.keys(translationsMap).length > 0);
+  const hasTranslation = hasInlineTranslations || Boolean(translatedSubject) || Boolean(translationText);
+
   const runTranslate = async () => {
     if (!replyTargetId) return;
-    if (translationText && !translating) {
-      const next = !showTranslation;
-      setShowTranslation(next);
-      if (next) scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+    if (hasTranslation && !translating) {
+      setShowTranslation((prev) => !prev);
       return;
     }
 
@@ -390,13 +391,15 @@ export const MessageReader: React.FC = () => {
 
     aiCancelRef.current?.();
     clearAiFlush();
+    setTranslationsMap(null);
+    setTranslatedSubject('');
     setTranslationText('');
     setTranslating(true);
     setShowTranslation(true);
-    scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
 
-    let receivedText = false;
+    let receivedAny = false;
     let hadError = false;
+    let mergedMap: Record<string, string> = {};
     const flushTranslation = () => {
       aiFlushTimerRef.current = null;
       const chunk = aiPendingBufferRef.current;
@@ -407,17 +410,22 @@ export const MessageReader: React.FC = () => {
 
     aiCancelRef.current = rpc.runSkill(
       'translate',
-      { Kind: 'message', ID: replyTargetId, PreserveHTML: false },
+      { Kind: 'message', ID: replyTargetId, PreserveHTML: true },
       {
         onMessage: (ev) => {
           if (ev.Kind === 'text') {
-            let piece = ev.Text || '';
-            if (!piece && ev.Translations) {
-              piece = Object.values(ev.Translations).filter(Boolean).join('\n\n');
+            if (ev.Translations && Object.keys(ev.Translations).length > 0) {
+              receivedAny = true;
+              mergedMap = { ...mergedMap, ...ev.Translations };
+              setTranslationsMap(mergedMap);
             }
-            if (piece) {
-              receivedText = true;
-              aiPendingBufferRef.current += piece;
+            if (ev.Subject) {
+              receivedAny = true;
+              setTranslatedSubject(ev.Subject);
+            }
+            if (ev.Text) {
+              receivedAny = true;
+              aiPendingBufferRef.current += ev.Text;
               if (aiFlushTimerRef.current === null) {
                 aiFlushTimerRef.current = setTimeout(flushTranslation, 32);
               }
@@ -432,12 +440,12 @@ export const MessageReader: React.FC = () => {
           flushTranslation();
           showToast(err.message, 'error');
           setTranslating(false);
-          if (!receivedText) setShowTranslation(false);
+          if (!receivedAny) setShowTranslation(false);
         },
         onEnd: () => {
           flushTranslation();
           setTranslating(false);
-          if (!receivedText && !hadError) {
+          if (!receivedAny && !hadError) {
             setShowTranslation(false);
             showToast(t('aiAlreadyInReadingLang'), 'info');
           }
@@ -446,7 +454,11 @@ export const MessageReader: React.FC = () => {
     );
   };
 
-  const isCollapsed = collapse > 0.45;
+  const isCollapsed = collapse > 0.35;
+  const displaySubject =
+    showTranslation && translatedSubject ? translatedSubject : thread?.Subject || '(No Subject)';
+  const latestSenderName = latestMessage ? parseSenderName(latestMessage.From).name : '';
+  const targetIsHtml = Boolean(loadedMessages[replyTargetId]?.HTML?.trim());
 
   return (
     <div
@@ -462,26 +474,29 @@ export const MessageReader: React.FC = () => {
           : undefined
       }
     >
-      {/* Top Reader Toolbar (macOS-style scroll-linked compact header) */}
+      {/* Top Reader Toolbar (macOS-style scroll-linked collapsing header) */}
       <header
         className={`glass-bar shrink-0 border-b pt-safe transition-colors ${
-          isCollapsed ? 'border-border shadow-xs' : 'border-border/50'
+          isCollapsed ? 'border-border shadow-xs' : 'border-border/40'
         }`}
       >
         <div
-          className="flex items-center gap-1.5 px-2 transition-[padding] duration-150"
-          style={{ paddingTop: `${8 - collapse * 3}px`, paddingBottom: `${8 - collapse * 3}px` }}
+          className="flex items-center gap-1 px-2 transition-[padding] duration-150"
+          style={{
+            paddingTop: `${Math.round(6 - collapse * 4)}px`,
+            paddingBottom: `${Math.round(6 - collapse * 4)}px`,
+          }}
         >
           <button
             type="button"
             onClick={() => openThread(null)}
-            className="shrink-0 rounded-xl p-2 hover:bg-muted active:scale-95 transition"
+            className="shrink-0 rounded-xl p-1.5 hover:bg-muted active:scale-95 transition"
             aria-label={t('back')}
           >
-            <ArrowLeft className="w-5 h-5" />
+            <ArrowLeft className={isCollapsed ? 'w-4 h-4' : 'w-5 h-5'} />
           </button>
 
-          {/* Compact 1-line Subject fades in smoothly as user scrolls up */}
+          {/* Compact 1-line Subject + Sender fades in smoothly as user scrolls */}
           <div
             className="min-w-0 flex-1 overflow-hidden"
             style={{
@@ -490,19 +505,20 @@ export const MessageReader: React.FC = () => {
               pointerEvents: isCollapsed ? 'auto' : 'none',
             }}
           >
-            <div className="truncate text-[14px] font-semibold leading-tight">
-              {thread?.Subject || '(No Subject)'}
-            </div>
+            <div className="truncate text-[13px] font-semibold leading-tight">{displaySubject}</div>
+            {latestSenderName && (
+              <div className="truncate text-[10px] text-muted-foreground leading-tight">{latestSenderName}</div>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {isCollapsed && (
+            {isCollapsed ? (
               <>
                 <button
                   type="button"
                   onClick={runSummarize}
                   disabled={summarizing}
-                  className="rounded-xl p-2 text-brand hover:bg-muted disabled:opacity-50"
+                  className="rounded-lg p-1.5 text-brand hover:bg-muted disabled:opacity-50"
                   aria-label={t('aiSummarize')}
                 >
                   {summarizing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
@@ -511,47 +527,60 @@ export const MessageReader: React.FC = () => {
                   type="button"
                   onClick={() => void runTranslate()}
                   disabled={translating}
-                  className="rounded-xl p-2 text-indigo-500 hover:bg-muted disabled:opacity-50"
+                  className={`rounded-lg p-1.5 hover:bg-muted disabled:opacity-50 ${
+                    showTranslation && hasTranslation
+                      ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                      : 'text-indigo-500'
+                  }`}
                   aria-label={t('aiTranslate')}
                 >
                   {translating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Languages className="w-4 h-4" />}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleStar()}
+                  className="rounded-lg p-1.5 hover:bg-muted"
+                  aria-label={isStarred ? t('unstar') : t('star')}
+                >
+                  <Star className={`w-4 h-4 ${isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleArchive()}
+                  className="rounded-xl p-1.5 hover:bg-muted"
+                  aria-label={t('archive')}
+                >
+                  <Archive className="w-[18px] h-[18px]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDelete()}
+                  className="rounded-xl p-1.5 text-destructive hover:bg-muted"
+                  aria-label={t('delete')}
+                >
+                  <Trash2 className="w-[18px] h-[18px]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLabelModal(true)}
+                  className="rounded-xl p-1.5 hover:bg-muted"
+                  aria-label={t('applyLabel')}
+                >
+                  <Tag className="w-[18px] h-[18px]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleStar()}
+                  className="rounded-xl p-1.5 hover:bg-muted"
+                  aria-label={isStarred ? t('unstar') : t('star')}
+                >
+                  <Star className={`w-[18px] h-[18px] ${isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
+                </button>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => void handleArchive()}
-              className="rounded-xl p-2 hover:bg-muted"
-              aria-label={t('archive')}
-            >
-              <Archive className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDelete()}
-              className="rounded-xl p-2 text-destructive hover:bg-muted"
-              aria-label={t('delete')}
-            >
-              <Trash2 className="w-5 h-5" />
-            </button>
-            {!isCollapsed && (
-              <button
-                type="button"
-                onClick={() => setShowLabelModal(true)}
-                className="rounded-xl p-2 hover:bg-muted"
-                aria-label={t('applyLabel')}
-              >
-                <Tag className="w-5 h-5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleToggleStar()}
-              className="rounded-xl p-2 hover:bg-muted"
-              aria-label={isStarred ? t('unstar') : t('star')}
-            >
-              <Star className={`w-5 h-5 ${isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
-            </button>
           </div>
         </div>
       </header>
@@ -560,7 +589,7 @@ export const MessageReader: React.FC = () => {
       <div
         ref={scrollContainerRef}
         onScroll={handleReaderScroll}
-        className="flex-1 overflow-y-auto px-4 py-3 space-y-3.5"
+        className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2.5"
       >
         {loading && !thread ? (
           <div className="flex items-center justify-center py-20 text-sm text-muted-foreground">
@@ -569,21 +598,21 @@ export const MessageReader: React.FC = () => {
           </div>
         ) : (
           <>
-            {/* Expanded Subject & Label Chips — scales & fades cleanly into the sticky top bar */}
+            {/* Expanded Subject, Labels & Reader AI Bar — shrinks & fades cleanly into the sticky top bar */}
             <div
-              className="space-y-2 origin-top-left will-change-transform"
+              className="space-y-2 origin-top will-change-transform"
               style={{
-                opacity: Math.max(0.12, 1 - collapse * 1.1),
-                transform: `scale(${1 - collapse * 0.06})`,
+                opacity: Math.max(0.08, 1 - collapse * 1.15),
+                transform: `translate3d(0, ${-collapse * 10}px, 0) scale(${1 - collapse * 0.08})`,
               }}
             >
-              <h1 className="text-[19px] font-bold leading-snug">{thread?.Subject || '(No Subject)'}</h1>
+              <h1 className="px-0.5 text-[17px] font-bold leading-snug">{displaySubject}</h1>
               {appliedLabels.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-1 px-0.5">
                   {appliedLabels.map((lbl) => (
                     <span
                       key={lbl.ID}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium"
                       style={{
                         backgroundColor: `${lbl.Color || '#3b82f6'}20`,
                         color: lbl.Color || '#3b82f6',
@@ -595,47 +624,51 @@ export const MessageReader: React.FC = () => {
                   ))}
                 </div>
               )}
-            </div>
 
-            {/* Reader AI Bar */}
-            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-surface p-2">
-              <button
-                type="button"
-                onClick={runSummarize}
-                disabled={summarizing}
-                className="flex items-center gap-1.5 rounded-xl bg-card px-3 py-1.5 text-xs font-medium shadow-xs hover:bg-muted disabled:opacity-60"
-              >
-                {summarizing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-brand" /> : <Sparkles className="w-3.5 h-3.5 text-brand" />}
-                {t('aiSummarize')}
-              </button>
+              {/* Compact 1-row Reader AI Bar */}
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border/80 bg-surface p-1.5">
+                <button
+                  type="button"
+                  onClick={runSummarize}
+                  disabled={summarizing}
+                  className="flex items-center gap-1 rounded-lg bg-card px-2.5 py-1 text-xs font-medium shadow-xs hover:bg-muted disabled:opacity-60"
+                >
+                  {summarizing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-brand" /> : <Sparkles className="w-3.5 h-3.5 text-brand" />}
+                  {t('aiSummarize')}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => void runTranslate()}
-                disabled={translating}
-                className="flex items-center gap-1.5 rounded-xl bg-card px-3 py-1.5 text-xs font-medium shadow-xs hover:bg-muted disabled:opacity-60"
-              >
-                {translating ? <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" /> : <Languages className="w-3.5 h-3.5 text-indigo-500" />}
-                {translationText
-                  ? showTranslation
-                    ? t('aiShowOriginal')
-                    : t('aiShowTranslation')
-                  : t('aiTranslate')}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => void runTranslate()}
+                  disabled={translating}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium shadow-xs disabled:opacity-60 ${
+                    showTranslation && hasTranslation
+                      ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                      : 'bg-card hover:bg-muted'
+                  }`}
+                >
+                  {translating ? <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" /> : <Languages className="w-3.5 h-3.5 text-indigo-500" />}
+                  {hasTranslation
+                    ? showTranslation
+                      ? t('aiShowOriginal')
+                      : t('aiShowTranslation')
+                    : t('aiTranslate')}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => replyTargetId && askWitAboutMessage(replyTargetId)}
-                className="flex items-center gap-1.5 rounded-xl bg-brand/12 px-3 py-1.5 text-xs font-semibold text-brand hover:bg-brand/20"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                {t('askWitAboutMail')}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => replyTargetId && askWitAboutMessage(replyTargetId)}
+                  className="flex items-center gap-1 rounded-lg bg-brand/12 px-2.5 py-1 text-xs font-semibold text-brand hover:bg-brand/20"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {t('askWitAboutMail')}
+                </button>
+              </div>
             </div>
 
             {/* AI Summary Card */}
             {(summaryText || summarizing) && (
-              <div className="rounded-2xl border border-blue-500/25 bg-blue-500/5 p-3.5 space-y-1.5">
+              <div className="rounded-2xl border border-blue-500/25 bg-blue-500/5 p-3 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 text-xs font-semibold text-brand">
                     <Sparkles className="w-3.5 h-3.5" />
@@ -651,49 +684,58 @@ export const MessageReader: React.FC = () => {
               </div>
             )}
 
-            {/* AI Translation Card */}
-            {showTranslation && (translationText || translating) && (
-              <div className="rounded-2xl border border-indigo-500/25 bg-indigo-500/5 p-3.5 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+            {/* Slim In-Place Translation Status Pill */}
+            {(translating || (showTranslation && hasTranslation)) && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-1.5 text-xs">
+                <span className="flex items-center gap-1.5 font-medium text-indigo-600 dark:text-indigo-400">
+                  {translating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
                     <Languages className="w-3.5 h-3.5" />
-                    {t('aiTranslate')}
-                  </span>
+                  )}
+                  {translating ? t('aiGenerating') : t('aiTranslate')}
+                </span>
+                {!translating && (
                   <button
                     type="button"
                     onClick={() => setShowTranslation(false)}
-                    className="text-xs font-medium text-indigo-600 dark:text-indigo-400"
+                    className="font-semibold text-indigo-600 dark:text-indigo-400"
                   >
                     {t('aiShowOriginal')}
                   </button>
-                </div>
-                <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                  {translationText || t('aiGenerating')}
-                </div>
+                )}
+              </div>
+            )}
+
+            {/* Fallback plain-text translation card ONLY if HTML email had no inline map */}
+            {showTranslation && !translating && targetIsHtml && !hasInlineTranslations && translationText && (
+              <div className="rounded-2xl border border-indigo-500/25 bg-indigo-500/5 p-3 space-y-1">
+                <div className="whitespace-pre-wrap text-sm leading-relaxed">{translationText}</div>
               </div>
             )}
 
             {/* Thread Messages */}
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {messages.map((summary) => {
                 const expanded = expandedIds.has(summary.ID);
                 const full = loadedMessages[summary.ID];
                 const sender = parseSenderName(summary.From);
-                const allowRemote = remoteLoadedIds.has(summary.ID);
+                const detailsOpen = expandedDetailsIds.has(summary.ID);
+                const isTranslationTarget = summary.ID === replyTargetId;
 
                 return (
                   <article
                     key={summary.ID}
                     className="overflow-hidden rounded-2xl border border-border bg-card shadow-xs"
                   >
-                    {/* Message Header */}
+                    {/* Compact Message Header */}
                     <button
                       type="button"
                       onClick={() => void toggleExpandMessage(summary.ID)}
-                      className="flex w-full items-start gap-3 p-3.5 text-left"
+                      className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left"
                     >
                       <div
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white ${avatarColor(
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white ${avatarColor(
                           sender.email || sender.name,
                         )}`}
                       >
@@ -701,90 +743,85 @@ export const MessageReader: React.FC = () => {
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-semibold">{sender.name}</span>
-                          <span className="shrink-0 text-xs text-muted-foreground">
+                          <span className="truncate text-[13px] font-semibold">{sender.name}</span>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
                             {formatRelativeDate(summary.Date, locale)}
                           </span>
                         </div>
-                        <div className="truncate text-xs text-muted-foreground">{sender.email}</div>
+                        <div className="truncate text-[11px] text-muted-foreground">{sender.email}</div>
                         {!expanded && (
-                          <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">{summary.Snippet}</p>
+                          <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">{summary.Snippet}</p>
                         )}
                       </div>
                       {expanded ? (
-                        <ChevronUp className="w-4 h-4 shrink-0 text-muted-foreground mt-1" />
+                        <ChevronUp className="w-4 h-4 shrink-0 text-muted-foreground" />
                       ) : (
-                        <ChevronDown className="w-4 h-4 shrink-0 text-muted-foreground mt-1" />
+                        <ChevronDown className="w-4 h-4 shrink-0 text-muted-foreground" />
                       )}
                     </button>
 
                     {expanded && full && (
-                      <div className="border-t border-border px-3.5 pb-4 pt-3 space-y-3">
-                        {/* Recipients & Security Banner */}
-                        <div className="space-y-1 text-xs text-muted-foreground">
-                          {full.To && full.To.length > 0 && (
-                            <div>
-                              <span className="font-medium text-foreground">{t('toLabel')}: </span>
-                              {full.To.join(', ')}
-                            </div>
-                          )}
-                          {full.Cc && full.Cc.length > 0 && (
-                            <div>
-                              <span className="font-medium text-foreground">{t('ccLabel')}: </span>
-                              {full.Cc.join(', ')}
-                            </div>
-                          )}
-                          {full.Security?.Status === 'verified' && (
-                            <div className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-400">
-                              <ShieldCheck className="w-3.5 h-3.5" />
-                              {t('verifiedSender')}
-                            </div>
-                          )}
-                          {(full.Security?.Status === 'warning' || full.Security?.Status === 'danger') && (
-                            <div className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-2.5 py-1.5 text-amber-700 dark:text-amber-300">
-                              <ShieldAlert className="w-4 h-4 shrink-0" />
-                              <span>{full.Security.Summary || t('securityWarning')}</span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Remote Images / Trackers Banner */}
-                        {(full.RemoteImagesBlocked > 0 || full.TrackersBlocked > 0) && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/70 px-3 py-2 text-xs">
-                            <span className="flex items-center gap-1.5 text-muted-foreground">
-                              <ImageIcon className="w-3.5 h-3.5" />
-                              {full.RemoteImagesBlocked > 0
-                                ? t('remoteImagesBlocked', { n: full.RemoteImagesBlocked })
-                                : t('trackersBlocked', { n: full.TrackersBlocked })}
-                            </span>
-                            {full.RemoteImagesBlocked > 0 && (
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleLoadRemoteImages(full.ID)}
-                                  className="font-semibold text-brand"
-                                >
-                                  {t('loadRemoteImages')}
-                                </button>
-                                {!full.InJunk && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleTrustSender(full.From, full.ID)}
-                                    className="font-medium text-muted-foreground underline"
-                                  >
-                                    {t('trustSender')}
-                                  </button>
+                      <div className="border-t border-border/70 px-3 pb-3 pt-2 space-y-2">
+                        {/* Compact collapsible recipient details & security warning */}
+                        {((full.To && full.To.length > 0) ||
+                          (full.Cc && full.Cc.length > 0) ||
+                          full.Security?.Status === 'verified') && (
+                          <div className="text-[11px] text-muted-foreground">
+                            <button
+                              type="button"
+                              onClick={() => toggleDetails(full.ID)}
+                              className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+                            >
+                              <span className="truncate max-w-[72vw]">
+                                {t('toLabel')}: {full.To?.join(', ') || '—'}
+                              </span>
+                              {full.Security?.Status === 'verified' && (
+                                <ShieldCheck className="w-3 h-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                              )}
+                              {detailsOpen ? (
+                                <ChevronUp className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3 shrink-0" />
+                              )}
+                            </button>
+                            {detailsOpen && (
+                              <div className="mt-1.5 space-y-1 rounded-lg bg-surface px-2.5 py-1.5">
+                                {full.To && full.To.length > 0 && (
+                                  <div>
+                                    <span className="font-medium text-foreground">{t('toLabel')}: </span>
+                                    {full.To.join(', ')}
+                                  </div>
+                                )}
+                                {full.Cc && full.Cc.length > 0 && (
+                                  <div>
+                                    <span className="font-medium text-foreground">{t('ccLabel')}: </span>
+                                    {full.Cc.join(', ')}
+                                  </div>
+                                )}
+                                {full.Security?.Status === 'verified' && (
+                                  <div className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                                    <ShieldCheck className="w-3 h-3" />
+                                    {t('verifiedSender')}
+                                  </div>
                                 )}
                               </div>
                             )}
                           </div>
                         )}
 
-                        {/* Email Body */}
+                        {(full.Security?.Status === 'warning' || full.Security?.Status === 'danger') && (
+                          <div className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+                            <ShieldAlert className="w-4 h-4 shrink-0" />
+                            <span>{full.Security.Summary || t('securityWarning')}</span>
+                          </div>
+                        )}
+
+                        {/* Email Body (always loads remote images directly; translates in-place when active) */}
                         <EmailBodyFrame
                           message={full}
                           darkMode={darkMode}
-                          allowRemoteImages={allowRemote}
+                          translations={showTranslation && isTranslationTarget ? translationsMap : null}
+                          translatedText={showTranslation && isTranslationTarget ? translationText : null}
                         />
 
                         {/* Attachments */}
@@ -839,9 +876,9 @@ export const MessageReader: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Reply / Reply All / Forward Bar */}
-      <footer className="glass-bar shrink-0 border-t border-border px-4 py-2.5 pb-safe">
-        <div className="grid grid-cols-3 gap-2">
+      {/* Compact Bottom Reply / Reply All / Forward Bar */}
+      <footer className="glass-bar shrink-0 border-t border-border px-3 py-1.5 pb-safe">
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             type="button"
             onClick={() =>
@@ -851,25 +888,25 @@ export const MessageReader: React.FC = () => {
                 accountId: latestMessage ? undefined : 1,
               })
             }
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card py-2.5 text-xs font-semibold hover:bg-muted"
+            className="flex items-center justify-center gap-1 rounded-xl border border-border bg-card py-2 text-xs font-semibold hover:bg-muted"
           >
-            <Reply className="w-4 h-4" />
+            <Reply className="w-3.5 h-3.5" />
             {t('reply')}
           </button>
           <button
             type="button"
             onClick={() => openCompose({ mode: 'reply_all', sourceMessageId: replyTargetId })}
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card py-2.5 text-xs font-semibold hover:bg-muted"
+            className="flex items-center justify-center gap-1 rounded-xl border border-border bg-card py-2 text-xs font-semibold hover:bg-muted"
           >
-            <ReplyAll className="w-4 h-4" />
+            <ReplyAll className="w-3.5 h-3.5" />
             {t('replyAll')}
           </button>
           <button
             type="button"
             onClick={() => openCompose({ mode: 'forward', sourceMessageId: replyTargetId })}
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card py-2.5 text-xs font-semibold hover:bg-muted"
+            className="flex items-center justify-center gap-1 rounded-xl border border-border bg-card py-2 text-xs font-semibold hover:bg-muted"
           >
-            <Forward className="w-4 h-4" />
+            <Forward className="w-3.5 h-3.5" />
             {t('forward')}
           </button>
         </div>

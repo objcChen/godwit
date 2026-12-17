@@ -21,6 +21,21 @@ describe('Godwit Mobile App', () => {
     // Trigger AI Summarize streaming
     fireEvent.click(screen.getByText('AI 总结'));
     expect(await screen.findByText(/Android APK 与 iOS 模拟器版本已完成集成/)).toBeInTheDocument();
+
+    // Trigger macOS-style in-place HTML translation (PreserveHTML: true)
+    fireEvent.click(screen.getByText('翻译'));
+    expect(
+      await screen.findByRole('heading', { name: '[译] Q4 Mobile Launch Readiness & iOS/Android Checklist' }),
+    ).toBeInTheDocument();
+    const frame = screen.getByTitle('Message 1001') as HTMLIFrameElement;
+    expect(frame.getAttribute('srcdoc')).toContain('Godwit 移动端 v1.0 发布');
+    expect(frame.getAttribute('srcdoc')).not.toContain('Godwit Mobile v1.0 Launch');
+
+    // Toggle back to original text in-place
+    fireEvent.click(screen.getAllByText('查看原文')[0]);
+    expect(
+      await screen.findByRole('heading', { name: 'Q4 Mobile Launch Readiness & iOS/Android Checklist' }),
+    ).toBeInTheDocument();
   });
 
   it('opens drawer, navigates to Wit AI, and supports all settings screens', async () => {

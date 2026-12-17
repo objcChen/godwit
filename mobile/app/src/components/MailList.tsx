@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Check,
@@ -149,6 +149,43 @@ export const MailList: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [showMoveSheet, setShowMoveSheet] = useState(false);
   const [showLabelSheet, setShowLabelSheet] = useState(false);
+
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+
+  const triggerLoadMore = useCallback(() => {
+    if (!nextCursor || loadingThreads) return;
+    void refreshThreads(true);
+  }, [nextCursor, loadingThreads, refreshThreads]);
+
+  useEffect(() => {
+    if (mailbox.kind === 'drafts' || mailbox.kind === 'outbox') return;
+    if (!nextCursor || loadingThreads) return;
+    const sentinel = loadMoreSentinelRef.current;
+    const root = listScrollRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          triggerLoadMore();
+        }
+      },
+      { root, rootMargin: '260px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [mailbox.kind, nextCursor, loadingThreads, triggerLoadMore]);
+
+  const handleListScroll = useCallback(() => {
+    if (mailbox.kind === 'drafts' || mailbox.kind === 'outbox') return;
+    if (!nextCursor || loadingThreads) return;
+    const el = listScrollRef.current;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 280) {
+      triggerLoadMore();
+    }
+  }, [mailbox.kind, nextCursor, loadingThreads, triggerLoadMore]);
 
   const selectionMode = selectedIds.size > 0;
 
@@ -433,7 +470,11 @@ export const MailList: React.FC = () => {
       )}
 
       {/* List Body */}
-      <div className="flex-1 overflow-y-auto divide-y divide-border pb-24">
+      <div
+        ref={listScrollRef}
+        onScroll={handleListScroll}
+        className="flex-1 overflow-y-auto divide-y divide-border pb-20"
+      >
         {/* Drafts view */}
         {mailbox.kind === 'drafts' && (
           drafts.length === 0 ? (
@@ -550,15 +591,12 @@ export const MailList: React.FC = () => {
             ))}
 
             {nextCursor && (
-              <div className="p-4 text-center">
-                <button
-                  type="button"
-                  onClick={() => void refreshThreads(true)}
-                  disabled={loadingThreads}
-                  className="rounded-xl border border-border px-4 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50"
-                >
-                  {t('loadMore')}
-                </button>
+              <div
+                ref={loadMoreSentinelRef}
+                className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingThreads ? 'animate-spin text-brand' : 'opacity-60'}`} />
+                <span>{loadingThreads ? t('loading') : t('loadMore')}</span>
               </div>
             )}
           </>

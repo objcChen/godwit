@@ -975,31 +975,62 @@ class MockBackend {
     if (method === 'RunSkill') {
       const [skillName, target] = params as [string, SkillTarget];
       const msg = this.messages.find((m) => m.ID === target?.ID);
-      const chunks =
-        skillName === 'translate'
-          ? [
-              `[译文] ${msg?.Subject ?? ''}\n\n`,
-              '你好 Alex，Android APK 和 iOS 模拟器构建进展顺利。',
-              '已完成离线 SQLite FTS5 搜索、系统密钥链隔离和 Wit AI 隐私脱敏。',
-              '明天上午 10:00 我们一起评审同步基准测试结果？',
-            ]
-          : [
-              '• **核心进展**：Android APK 与 iOS 模拟器版本已完成集成。\n',
-              '• **关键能力**：离线 SQLite+FTS5 搜索、原生 Keychain/Keystore 凭证隔离、Wit AI 脱敏。\n',
-              '• **待办事项**：明天 10:00 评审离线同步基准测试数据。',
-            ];
-      chunks.forEach((chunk, i) => {
+      if (skillName === 'translate' && target?.PreserveHTML) {
         timers.push(
           setTimeout(() => {
             if (cancelled) return;
-            onMessage({ Kind: 'text', Text: chunk } satisfies AIEvent);
-            if (i === chunks.length - 1) {
-              onMessage({ Kind: 'done' } satisfies AIEvent);
-              onEnd();
-            }
-          }, 120 * (i + 1)),
+            onMessage({
+              Kind: 'text',
+              Subject: msg?.Subject ? `[译] ${msg.Subject}` : '',
+              Text: '你好 Alex，Android APK 和 iOS 模拟器构建进展顺利。明天上午 10:00 我们一起评审同步基准测试结果？',
+              Translations: {
+                'Godwit Mobile v1.0 Launch': 'Godwit 移动端 v1.0 发布',
+                'Embedded Go Engine + Capacitor Native Shells': '内嵌 Go 引擎 + Capacitor 原生壳',
+                'Hi Alex,': '你好 Alex，',
+                'The Android APK and iOS Simulator builds are looking great. Key milestones completed:':
+                  'Android APK 和 iOS 模拟器构建进展非常顺利，关键里程碑已完成：',
+                'Offline SQLite + FTS5': '离线 SQLite + FTS5',
+                'local search under 15ms': '本地搜索低于 15 毫秒',
+                'Keychain / Keystore': '系统钥匙串 / Keystore',
+                'credential isolation': '凭证安全隔离',
+                'Wit AI': 'Wit AI',
+                'streaming assistant & privacy masking': '流式助手与隐私脱敏',
+                'Can we review the offline sync benchmarks tomorrow at 10:00 AM?':
+                  '明天上午 10:00 我们一起评审离线同步基准测试结果？',
+                'Best,': '祝好，',
+              },
+            } satisfies AIEvent);
+            onMessage({ Kind: 'done' } satisfies AIEvent);
+            onEnd();
+          }, 120),
         );
-      });
+      } else {
+        const chunks =
+          skillName === 'translate'
+            ? [
+                `[译文] ${msg?.Subject ?? ''}\n\n`,
+                '你好 Alex，Android APK 和 iOS 模拟器构建进展顺利。',
+                '已完成离线 SQLite FTS5 搜索、系统密钥链隔离和 Wit AI 隐私脱敏。',
+                '明天上午 10:00 我们一起评审同步基准测试结果？',
+              ]
+            : [
+                '• **核心进展**：Android APK 与 iOS 模拟器版本已完成集成。\n',
+                '• **关键能力**：离线 SQLite+FTS5 搜索、原生 Keychain/Keystore 凭证隔离、Wit AI 脱敏。\n',
+                '• **待办事项**：明天 10:00 评审离线同步基准测试数据。',
+              ];
+        chunks.forEach((chunk, i) => {
+          timers.push(
+            setTimeout(() => {
+              if (cancelled) return;
+              onMessage({ Kind: 'text', Text: chunk } satisfies AIEvent);
+              if (i === chunks.length - 1) {
+                onMessage({ Kind: 'done' } satisfies AIEvent);
+                onEnd();
+              }
+            }, 120 * (i + 1)),
+          );
+        });
+      }
     } else if (method === 'Ask' || method === 'AskWith') {
       const [convId, prompt] = params as [number, string];
       const turnId = `turn-${Date.now()}`;

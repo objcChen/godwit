@@ -206,19 +206,6 @@ export const GeneralSettings: React.FC = () => {
           {t('imagesAndPrivacy')}
         </h3>
 
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground">{t('remoteImagesPolicy')}</label>
-          <select
-            value={settings?.RemoteImages || 'auto'}
-            onChange={(e) => void updateSettings({ RemoteImages: e.target.value })}
-            className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-sm"
-          >
-            <option value="auto">{t('remoteImagesAuto')}</option>
-            <option value="trusted">{t('remoteImagesTrusted')}</option>
-            <option value="ask">{t('remoteImagesAsk')}</option>
-          </select>
-        </div>
-
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="text-muted-foreground">{t('imageRetention')}</span>
           <input
