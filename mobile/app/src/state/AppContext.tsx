@@ -16,6 +16,7 @@ import type {
 } from '../types/godwit';
 
 export type NavTab = 'mail' | 'search' | 'wit' | 'settings';
+export type SettingsSection = 'root' | 'accounts' | 'ai' | 'rules' | 'general';
 
 export type ActiveMailbox =
   | { kind: 'unified'; unified: 'inbox' | 'starred'; titleKey: TranslationKey }
@@ -51,8 +52,11 @@ interface AppContextValue {
 
   activeTab: NavTab;
   setActiveTab: (tab: NavTab) => void;
+  settingsSection: SettingsSection;
+  setSettingsSection: (section: SettingsSection) => void;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
+  handleBack: () => boolean;
 
   accounts: Account[];
   foldersByAccount: Record<number, Folder[]>;
@@ -99,6 +103,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const [activeTab, setActiveTab] = useState<NavTab>('mail');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('root');
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -450,8 +455,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateSettings,
       activeTab,
       setActiveTab,
+      settingsSection,
+      setSettingsSection,
       drawerOpen,
       setDrawerOpen,
+      handleBack: () => {
+        if (composeRequest) {
+          closeCompose();
+          return true;
+        }
+        if (drawerOpen) {
+          setDrawerOpen(false);
+          return true;
+        }
+        if (activeThreadId !== null) {
+          setActiveThreadId(null);
+          return true;
+        }
+        if (activeTab === 'settings' && settingsSection !== 'root') {
+          setSettingsSection('root');
+          return true;
+        }
+        if (activeTab !== 'mail') {
+          setActiveTab('mail');
+          return true;
+        }
+        if (mailbox.kind !== 'unified' || mailbox.unified !== 'inbox') {
+          setMailbox({ kind: 'unified', unified: 'inbox', titleKey: 'unifiedInbox' });
+          return true;
+        }
+        return false;
+      },
       accounts,
       foldersByAccount,
       labels,
@@ -489,6 +523,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       settings,
       updateSettings,
       activeTab,
+      settingsSection,
       drawerOpen,
       accounts,
       foldersByAccount,

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { AlertTriangle, RefreshCw, WifiOff } from 'lucide-react';
 import { BottomNav } from './components/BottomNav';
 import { ComposeModal } from './components/ComposeModal';
@@ -10,6 +10,12 @@ import { SettingsView } from './components/SettingsView';
 import { WitView } from './components/WitView';
 import { AppProvider, useApp } from './state/AppContext';
 
+declare global {
+  interface Window {
+    __godwitHandleBack?: () => 'handled' | 'exit';
+  }
+}
+
 const AppShell: React.FC = () => {
   const {
     connection,
@@ -18,9 +24,17 @@ const AppShell: React.FC = () => {
     retryConnection,
     activeTab,
     activeThreadId,
+    handleBack,
     toasts,
     t,
   } = useApp();
+
+  useEffect(() => {
+    window.__godwitHandleBack = () => (handleBack() ? 'handled' : 'exit');
+    return () => {
+      delete window.__godwitHandleBack;
+    };
+  }, [handleBack]);
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-background text-foreground">

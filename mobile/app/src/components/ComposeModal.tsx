@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../lib/format';
 import { rpc } from '../lib/rpc';
+import { useSwipeBack } from '../lib/useSwipeBack';
 import { useApp } from '../state/AppContext';
 import type { ContactCompletion, Draft, Identity, Signature } from '../types/godwit';
 
@@ -144,6 +145,10 @@ export const ComposeModal: React.FC = () => {
 
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const swipeBack = useSwipeBack({
+    onBack: closeCompose,
+    enabled: Boolean(composeRequest) && !showSchedule,
+  });
 
   // Initialize draft when composeRequest opens
   useEffect(() => {
@@ -326,7 +331,22 @@ export const ComposeModal: React.FC = () => {
         : t('newMessage');
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-background" role="dialog" aria-modal="true" aria-label={titleText}>
+    <div
+      className="fixed inset-0 z-50 flex flex-col bg-background"
+      role="dialog"
+      aria-modal="true"
+      aria-label={titleText}
+      {...swipeBack.bind}
+      style={
+        swipeBack.offsetX > 0
+          ? {
+              transform: `translate3d(${swipeBack.offsetX}px, 0, 0)`,
+              transition: swipeBack.dragging ? 'none' : 'transform 180ms ease-out',
+              boxShadow: '-8px 0 24px rgba(0, 0, 0, 0.16)',
+            }
+          : undefined
+      }
+    >
       {/* Top Bar */}
       <header className="glass-bar shrink-0 border-b border-border pt-safe">
         <div className="flex items-center justify-between px-3 py-2.5">

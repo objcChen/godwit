@@ -16,8 +16,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { avatarColor, getInitials } from '../lib/format';
+import { useSwipeBack } from '../lib/useSwipeBack';
 import { useApp, type ActiveMailbox } from '../state/AppContext';
-import type { Folder } from '../types/godwit';
+import type { Account, Folder } from '../types/godwit';
 
 const GodwitMark: React.FC<{ className?: string }> = ({ className = 'w-6 h-6' }) => (
   <svg xmlns="http://www.w3.org/2000/svg" fill="currentColor" viewBox="0 0 512 512" className={className} aria-hidden="true">
@@ -60,7 +62,13 @@ export const Drawer: React.FC = () => {
     t,
   } = useApp();
 
+  // Folders per account default collapsed so all email accounts are immediately visible right under Unified Inbox.
   const [expandedAccounts, setExpandedAccounts] = useState<Record<number, boolean>>({});
+  const swipeClose = useSwipeBack({
+    direction: 'left',
+    onBack: () => setDrawerOpen(false),
+    enabled: drawerOpen,
+  });
 
   if (!drawerOpen) return null;
 
@@ -97,8 +105,26 @@ export const Drawer: React.FC = () => {
     }
   };
 
-  const toggleAccount = (id: number) => {
-    setExpandedAccounts((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }));
+  const getInboxFolder = (acc: Account): Folder | undefined => {
+    const list = foldersByAccount[acc.ID] ?? [];
+    return list.find((f) => f.Role === 'inbox') ?? list[0];
+  };
+
+  const openAccountInbox = (acc: Account) => {
+    const inbox = getInboxFolder(acc);
+    if (!inbox) return;
+    selectMailbox({
+      kind: 'folder',
+      folderId: inbox.ID,
+      accountId: acc.ID,
+      title: acc.Alias || acc.Email,
+      role: inbox.Role,
+    });
+  };
+
+  const toggleAccountFolders = (id: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setExpandedAccounts((prev) => ({ ...prev, [id]: !(prev[id] ?? false) }));
   };
 
   return (
@@ -107,7 +133,18 @@ export const Drawer: React.FC = () => {
         className="fixed inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity"
         onClick={() => setDrawerOpen(false)}
       />
-      <aside className="relative z-10 flex h-full w-[82vw] max-w-[320px] flex-col bg-card text-card-foreground shadow-2xl pt-safe pb-safe">
+      <aside
+        {...swipeClose.bind}
+        style={
+          swipeClose.offsetX < 0
+            ? {
+                transform: `translate3d(${swipeClose.offsetX}px, 0, 0)`,
+                transition: swipeClose.dragging ? 'none' : 'transform 180ms ease-out',
+              }
+            : undefined
+        }
+        className="relative z-10 flex h-full w-[84vw] max-w-[330px] flex-col bg-card text-card-foreground shadow-2xl pt-safe pb-safe"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-border px-4 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -131,19 +168,19 @@ export const Drawer: React.FC = () => {
 
         {/* Scrollable sections */}
         <div className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5">
-          {/* Unified shortcuts */}
+          {/* Unified Inbox + All Accounts directly below */}
           <div className="space-y-1">
             <button
               type="button"
               onClick={() => selectMailbox({ kind: 'unified', unified: 'inbox', titleKey: 'unifiedInbox' })}
-              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
+              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-semibold transition ${
                 isSelected({ kind: 'unified', unified: 'inbox', titleKey: 'unifiedInbox' })
                   ? 'bg-brand/12 text-brand'
                   : 'hover:bg-muted'
               }`}
             >
               <span className="flex items-center gap-3">
-                <Inbox className="w-4 h-4" />
+                <Inbox className="w-4 h-4 shrink-0" />
                 {t('unifiedInbox')}
               </span>
               {totalInboxUnread > 0 && (
@@ -153,54 +190,173 @@ export const Drawer: React.FC = () => {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => selectMailbox({ kind: 'unified', unified: 'starred', titleKey: 'starred' })}
-              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                isSelected({ kind: 'unified', unified: 'starred', titleKey: 'starred' })
-                  ? 'bg-brand/12 text-brand'
-                  : 'hover:bg-muted'
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <Star className="w-4 h-4" />
-                {t('starred')}
-              </span>
-            </button>
+            {/* All Accounts listed directly under Unified Inbox, clickable to view each account's mail */}
+            {accounts.length > 0 && (
+              <div className="pl-2 pt-0.5 space-y-0.5">
+                {accounts.map((acc) => {
+                  const inbox = getInboxFolder(acc);
+                  const accFolders = foldersByAccount[acc.ID] ?? [];
+                  const extraFolders = accFolders.filter((f) => !inbox || f.ID !== inbox.ID);
+                  const isOpen = expandedAccounts[acc.ID] ?? false;
+                  const inboxTarget: ActiveMailbox | null = inbox
+                    ? {
+                        kind: 'folder',
+                        folderId: inbox.ID,
+                        accountId: acc.ID,
+                        title: acc.Alias || acc.Email,
+                        role: inbox.Role,
+                      }
+                    : null;
+                  const inboxActive = inboxTarget ? isSelected(inboxTarget) : false;
 
-            <button
-              type="button"
-              onClick={() => selectMailbox({ kind: 'drafts', accountId: 0 })}
-              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                isSelected({ kind: 'drafts', accountId: 0 }) ? 'bg-brand/12 text-brand' : 'hover:bg-muted'
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <FileEdit className="w-4 h-4" />
-                {t('drafts')}
-              </span>
-              {drafts.length > 0 && (
-                <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">{drafts.length}</span>
-              )}
-            </button>
+                  return (
+                    <div key={acc.ID} className="space-y-0.5">
+                      <div
+                        className={`flex items-center gap-1 rounded-xl pr-1 transition ${
+                          inboxActive ? 'bg-brand/12 text-brand' : 'hover:bg-muted'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openAccountInbox(acc)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left"
+                        >
+                          <span
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white ${avatarColor(
+                              acc.Email,
+                            )}`}
+                          >
+                            {getInitials(acc.Alias || acc.Email)}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className={`block truncate text-[13px] leading-tight ${inboxActive ? 'font-semibold' : 'font-medium'}`}>
+                              {acc.Email}
+                            </span>
+                            {acc.Alias && (
+                              <span className="block truncate text-[11px] leading-tight text-muted-foreground">
+                                {acc.Alias}
+                              </span>
+                            )}
+                          </span>
+                        </button>
 
-            <button
-              type="button"
-              onClick={() => selectMailbox({ kind: 'outbox', accountId: 0 })}
-              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                isSelected({ kind: 'outbox', accountId: 0 }) ? 'bg-brand/12 text-brand' : 'hover:bg-muted'
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <Clock className="w-4 h-4" />
-                {t('outbox')}
-              </span>
-              {outbox.length > 0 && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400">
-                  {outbox.length}
+                        {inbox && inbox.Unread > 0 && (
+                          <span
+                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
+                              inboxActive
+                                ? 'bg-brand text-brand-foreground'
+                                : 'bg-muted text-foreground'
+                            }`}
+                          >
+                            {inbox.Unread}
+                          </span>
+                        )}
+
+                        {extraFolders.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => toggleAccountFolders(acc.ID, e)}
+                            className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted/80"
+                            aria-label={`${acc.Email} folders`}
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+
+                      {isOpen && extraFolders.length > 0 && (
+                        <div className="pl-7 space-y-0.5 pb-1">
+                          {extraFolders.map((f) => {
+                            const target: ActiveMailbox = {
+                              kind: 'folder',
+                              folderId: f.ID,
+                              accountId: acc.ID,
+                              title: `${acc.Alias || acc.Email} · ${folderDisplayName(f)}`,
+                              role: f.Role,
+                            };
+                            return (
+                              <button
+                                key={f.ID}
+                                type="button"
+                                onClick={() => selectMailbox(target)}
+                                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
+                                  isSelected(target) ? 'bg-brand/12 font-semibold text-brand' : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 truncate">
+                                  {folderIcon(f.Role)}
+                                  <span className="truncate">{folderDisplayName(f)}</span>
+                                </span>
+                                {f.Unread > 0 && (
+                                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-foreground">
+                                    {f.Unread}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="pt-1.5 space-y-0.5 border-t border-border/60 mt-2">
+              <button
+                type="button"
+                onClick={() => selectMailbox({ kind: 'unified', unified: 'starred', titleKey: 'starred' })}
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm font-medium transition ${
+                  isSelected({ kind: 'unified', unified: 'starred', titleKey: 'starred' })
+                    ? 'bg-brand/12 text-brand'
+                    : 'hover:bg-muted'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Star className="w-4 h-4" />
+                  {t('starred')}
                 </span>
-              )}
-            </button>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectMailbox({ kind: 'drafts', accountId: 0 })}
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm font-medium transition ${
+                  isSelected({ kind: 'drafts', accountId: 0 }) ? 'bg-brand/12 text-brand' : 'hover:bg-muted'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <FileEdit className="w-4 h-4" />
+                  {t('drafts')}
+                </span>
+                {drafts.length > 0 && (
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">{drafts.length}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectMailbox({ kind: 'outbox', accountId: 0 })}
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm font-medium transition ${
+                  isSelected({ kind: 'outbox', accountId: 0 }) ? 'bg-brand/12 text-brand' : 'hover:bg-muted'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Clock className="w-4 h-4" />
+                  {t('outbox')}
+                </span>
+                {outbox.length > 0 && (
+                  <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400">
+                    {outbox.length}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Saved Views */}
@@ -262,69 +418,6 @@ export const Drawer: React.FC = () => {
               })}
             </div>
           )}
-
-          {/* Per-Account Folders */}
-          <div className="space-y-2">
-            <div className="px-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              {t('accountsSection')}
-            </div>
-            {accounts.map((acc) => {
-              const isOpen = expandedAccounts[acc.ID] ?? true;
-              const accFolders = foldersByAccount[acc.ID] ?? [];
-              return (
-                <div key={acc.ID} className="space-y-0.5">
-                  <button
-                    type="button"
-                    onClick={() => toggleAccount(acc.ID)}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-muted"
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      {isOpen ? (
-                        <ChevronDown className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
-                      )}
-                      <span className="truncate text-xs font-semibold">{acc.Alias || acc.Name || acc.Email}</span>
-                    </span>
-                    <span className="truncate max-w-[120px] text-[11px] text-muted-foreground">{acc.Email}</span>
-                  </button>
-                  {isOpen && (
-                    <div className="pl-3 space-y-0.5">
-                      {accFolders.map((f) => {
-                        const target: ActiveMailbox = {
-                          kind: 'folder',
-                          folderId: f.ID,
-                          accountId: acc.ID,
-                          title: `${acc.Alias || acc.Name || acc.Email} · ${folderDisplayName(f)}`,
-                          role: f.Role,
-                        };
-                        return (
-                          <button
-                            key={f.ID}
-                            type="button"
-                            onClick={() => selectMailbox(target)}
-                            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm transition ${
-                              isSelected(target) ? 'bg-brand/12 font-medium text-brand' : 'hover:bg-muted'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2.5 truncate">
-                              {folderIcon(f.Role)}
-                              <span className="truncate">{folderDisplayName(f)}</span>
-                            </span>
-                            {f.Unread > 0 && (
-                              <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-semibold text-foreground">
-                                {f.Unread}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         </div>
 
         {/* Footer Settings Shortcut */}

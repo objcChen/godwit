@@ -219,7 +219,14 @@ export class GodwitRpcClient {
           throw new RpcError(401, 'Unauthorized stream request');
         }
         if (!res.ok || !res.body) {
-          throw new RpcError(res.status, `Stream HTTP error ${res.status}`);
+          let detail = `Stream HTTP error ${res.status}`;
+          try {
+            const errJson = (await res.json()) as { error?: { message?: string }; message?: string };
+            detail = errJson?.error?.message || errJson?.message || detail;
+          } catch {
+            // ignore non-JSON body
+          }
+          throw new RpcError(res.status, detail);
         }
 
         const reader = res.body.getReader();

@@ -25,6 +25,7 @@ import { mobileBridge } from '../lib/bridge';
 import { avatarColor, formatBytes, formatRelativeDate, getInitials, parseSenderName } from '../lib/format';
 import { buildMobileEmailSrcDoc } from '../lib/htmlSanitizer';
 import { rpc } from '../lib/rpc';
+import { useSwipeBack } from '../lib/useSwipeBack';
 import { useApp } from '../state/AppContext';
 import type { AppliedLabel, AttachmentInfo, Message, Thread } from '../types/godwit';
 
@@ -93,6 +94,8 @@ export const MessageReader: React.FC = () => {
     refreshMetadata,
     darkMode,
     settings,
+    updateSettings,
+    connection,
     labels,
     locale,
     t,
@@ -114,6 +117,26 @@ export const MessageReader: React.FC = () => {
   const [translating, setTranslating] = useState(false);
   const [showTranslation, setShowTranslation] = useState(false);
 
+  // macOS-style scroll-linked header collapse progress in [0, 1]
+  const [collapse, setCollapse] = useState(0);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const swipeBack = useSwipeBack({
+    onBack: () => openThread(null),
+    enabled: !showLabelModal,
+  });
+
+  const handleReaderScroll = () => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const top = scrollContainerRef.current?.scrollTop ?? 0;
+      const next = Math.min(1, Math.max(0, (top - 8) / 76));
+      setCollapse((prev) => (Math.abs(prev - next) > 0.02 || next === 0 || next === 1 ? next : prev));
+    });
+  };
+
   const aiCancelRef = useRef<(() => void) | null>(null);
   const aiFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiPendingBufferRef = useRef('');
@@ -130,6 +153,9 @@ export const MessageReader: React.FC = () => {
     return () => {
       aiCancelRef.current?.();
       clearAiFlush();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
     };
   }, []);
 
@@ -148,6 +174,10 @@ export const MessageReader: React.FC = () => {
     setAppliedLabels([]);
     setSummarizing(false);
     setTranslating(false);
+    setCollapse(0);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
 
     const load = async () => {
       setLoading(true);
@@ -290,6 +320,7 @@ export const MessageReader: React.FC = () => {
     clearAiFlush();
     setSummaryText('');
     setSummarizing(true);
+    scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
     const flushSummary = () => {
       aiFlushTimerRef.current = null;
       const chunk = aiPendingBufferRef.current;
@@ -324,17 +355,48 @@ export const MessageReader: React.FC = () => {
     );
   };
 
-  const runTranslate = () => {
+  const runTranslate = async () => {
     if (!replyTargetId) return;
     if (translationText && !translating) {
-      setShowTranslation((v) => !v);
+      const next = !showTranslation;
+      setShowTranslation(next);
+      if (next) scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
       return;
     }
+
+    // Ensure mobile does not stay stuck on macOS-only system-translation or missing reading language.
+    try {
+      const patch: Partial<NonNullable<typeof settings>> = {};
+      if (
+        settings?.Translator === 'plugin/system-translation' &&
+        (connection?.platform === 'android' || connection?.platform === 'ios')
+      ) {
+        patch.Translator = '';
+      }
+      if (settings && !settings.ReadingLanguage && !settings.UILanguage) {
+        const nav = (typeof navigator !== 'undefined' ? navigator.language : '').toLowerCase();
+        patch.ReadingLanguage = nav.startsWith('zh')
+          ? nav.includes('tw') || nav.includes('hk') || nav.includes('hant')
+            ? 'zh-Hant'
+            : 'zh-Hans'
+          : 'zh-Hans';
+      }
+      if (Object.keys(patch).length > 0) {
+        await updateSettings(patch);
+      }
+    } catch {
+      // Proceed and let backend report any settings/model error clearly.
+    }
+
     aiCancelRef.current?.();
     clearAiFlush();
     setTranslationText('');
     setTranslating(true);
     setShowTranslation(true);
+    scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+
+    let receivedText = false;
+    let hadError = false;
     const flushTranslation = () => {
       aiFlushTimerRef.current = null;
       const chunk = aiPendingBufferRef.current;
@@ -342,48 +404,120 @@ export const MessageReader: React.FC = () => {
       aiPendingBufferRef.current = '';
       setTranslationText((prev) => prev + chunk);
     };
+
     aiCancelRef.current = rpc.runSkill(
       'translate',
       { Kind: 'message', ID: replyTargetId, PreserveHTML: false },
       {
         onMessage: (ev) => {
-          if (ev.Kind === 'text' && ev.Text) {
-            aiPendingBufferRef.current += ev.Text;
-            if (aiFlushTimerRef.current === null) {
-              aiFlushTimerRef.current = setTimeout(flushTranslation, 32);
+          if (ev.Kind === 'text') {
+            let piece = ev.Text || '';
+            if (!piece && ev.Translations) {
+              piece = Object.values(ev.Translations).filter(Boolean).join('\n\n');
+            }
+            if (piece) {
+              receivedText = true;
+              aiPendingBufferRef.current += piece;
+              if (aiFlushTimerRef.current === null) {
+                aiFlushTimerRef.current = setTimeout(flushTranslation, 32);
+              }
             }
           } else if (ev.Kind === 'error' && ev.Err) {
+            hadError = true;
             showToast(ev.Err.Msg || ev.Err.Code || 'AI error', 'error');
           }
         },
         onError: (err) => {
+          hadError = true;
           flushTranslation();
           showToast(err.message, 'error');
           setTranslating(false);
+          if (!receivedText) setShowTranslation(false);
         },
         onEnd: () => {
           flushTranslation();
           setTranslating(false);
+          if (!receivedText && !hadError) {
+            setShowTranslation(false);
+            showToast(t('aiAlreadyInReadingLang'), 'info');
+          }
         },
       },
     );
   };
 
+  const isCollapsed = collapse > 0.45;
+
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-background">
-      {/* Top Reader Toolbar */}
-      <header className="glass-bar shrink-0 border-b border-border pt-safe">
-        <div className="flex items-center justify-between px-2 py-2">
+    <div
+      className="fixed inset-0 z-40 flex flex-col bg-background"
+      {...swipeBack.bind}
+      style={
+        swipeBack.offsetX > 0
+          ? {
+              transform: `translate3d(${swipeBack.offsetX}px, 0, 0)`,
+              transition: swipeBack.dragging ? 'none' : 'transform 180ms ease-out',
+              boxShadow: '-8px 0 24px rgba(0, 0, 0, 0.16)',
+            }
+          : undefined
+      }
+    >
+      {/* Top Reader Toolbar (macOS-style scroll-linked compact header) */}
+      <header
+        className={`glass-bar shrink-0 border-b pt-safe transition-colors ${
+          isCollapsed ? 'border-border shadow-xs' : 'border-border/50'
+        }`}
+      >
+        <div
+          className="flex items-center gap-1.5 px-2 transition-[padding] duration-150"
+          style={{ paddingTop: `${8 - collapse * 3}px`, paddingBottom: `${8 - collapse * 3}px` }}
+        >
           <button
             type="button"
             onClick={() => openThread(null)}
-            className="rounded-xl p-2 hover:bg-muted"
+            className="shrink-0 rounded-xl p-2 hover:bg-muted active:scale-95 transition"
             aria-label={t('back')}
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center gap-1">
+          {/* Compact 1-line Subject fades in smoothly as user scrolls up */}
+          <div
+            className="min-w-0 flex-1 overflow-hidden"
+            style={{
+              opacity: collapse,
+              transform: `translate3d(0, ${(1 - collapse) * 6}px, 0)`,
+              pointerEvents: isCollapsed ? 'auto' : 'none',
+            }}
+          >
+            <div className="truncate text-[14px] font-semibold leading-tight">
+              {thread?.Subject || '(No Subject)'}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {isCollapsed && (
+              <>
+                <button
+                  type="button"
+                  onClick={runSummarize}
+                  disabled={summarizing}
+                  className="rounded-xl p-2 text-brand hover:bg-muted disabled:opacity-50"
+                  aria-label={t('aiSummarize')}
+                >
+                  {summarizing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runTranslate()}
+                  disabled={translating}
+                  className="rounded-xl p-2 text-indigo-500 hover:bg-muted disabled:opacity-50"
+                  aria-label={t('aiTranslate')}
+                >
+                  {translating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Languages className="w-4 h-4" />}
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => void handleArchive()}
@@ -400,14 +534,16 @@ export const MessageReader: React.FC = () => {
             >
               <Trash2 className="w-5 h-5" />
             </button>
-            <button
-              type="button"
-              onClick={() => setShowLabelModal(true)}
-              className="rounded-xl p-2 hover:bg-muted"
-              aria-label={t('applyLabel')}
-            >
-              <Tag className="w-5 h-5" />
-            </button>
+            {!isCollapsed && (
+              <button
+                type="button"
+                onClick={() => setShowLabelModal(true)}
+                className="rounded-xl p-2 hover:bg-muted"
+                aria-label={t('applyLabel')}
+              >
+                <Tag className="w-5 h-5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleToggleStar()}
@@ -421,7 +557,11 @@ export const MessageReader: React.FC = () => {
       </header>
 
       {/* Scrollable Thread Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleReaderScroll}
+        className="flex-1 overflow-y-auto px-4 py-3 space-y-3.5"
+      >
         {loading && !thread ? (
           <div className="flex items-center justify-center py-20 text-sm text-muted-foreground">
             <Loader2 className="w-5 h-5 mr-2 animate-spin" />
@@ -429,9 +569,15 @@ export const MessageReader: React.FC = () => {
           </div>
         ) : (
           <>
-            {/* Subject & Label Chips */}
-            <div className="space-y-2">
-              <h1 className="text-xl font-bold leading-snug">{thread?.Subject || '(No Subject)'}</h1>
+            {/* Expanded Subject & Label Chips — scales & fades cleanly into the sticky top bar */}
+            <div
+              className="space-y-2 origin-top-left will-change-transform"
+              style={{
+                opacity: Math.max(0.12, 1 - collapse * 1.1),
+                transform: `scale(${1 - collapse * 0.06})`,
+              }}
+            >
+              <h1 className="text-[19px] font-bold leading-snug">{thread?.Subject || '(No Subject)'}</h1>
               {appliedLabels.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {appliedLabels.map((lbl) => (
@@ -465,7 +611,7 @@ export const MessageReader: React.FC = () => {
 
               <button
                 type="button"
-                onClick={runTranslate}
+                onClick={() => void runTranslate()}
                 disabled={translating}
                 className="flex items-center gap-1.5 rounded-xl bg-card px-3 py-1.5 text-xs font-medium shadow-xs hover:bg-muted disabled:opacity-60"
               >

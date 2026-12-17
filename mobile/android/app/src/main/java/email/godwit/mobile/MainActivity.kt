@@ -2,10 +2,19 @@ package email.godwit.mobile
 
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
+import android.view.View
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.getcapacitor.BridgeActivity
 import java.util.concurrent.Executors
+import kotlin.math.max
 
 class MainActivity : BridgeActivity() {
 
@@ -17,6 +26,9 @@ class MainActivity : BridgeActivity() {
         // Capacitor requires custom plugins to be registered before super.onCreate.
         registerPlugin(GodwitEnginePlugin::class.java)
         super.onCreate(savedInstanceState)
+
+        setupEdgeToEdgeInsets()
+        setupPredictiveBackNavigation()
 
         // Warm up the embedded Go engine immediately on launch.
         val appContext = applicationContext
@@ -31,6 +43,57 @@ class MainActivity : BridgeActivity() {
         }
 
         handleOAuthIntentIfPresent(intent)
+    }
+
+    private fun setupEdgeToEdgeInsets() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val nightMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val bgColor = if (nightMode) Color.parseColor("#111215") else Color.parseColor("#FFFFFF")
+        @Suppress("DEPRECATION")
+        window.statusBarColor = bgColor
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = bgColor
+
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !nightMode
+        controller.isAppearanceLightNavigationBars = !nightMode
+
+        val contentView: View = findViewById(android.R.id.content)
+        contentView.setBackgroundColor(bgColor)
+        ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(
+                sysBars.left,
+                sysBars.top,
+                sysBars.right,
+                max(sysBars.bottom, ime.bottom)
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(contentView)
+    }
+
+    private fun setupPredictiveBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val webView = bridge?.webView
+                if (webView == null) {
+                    moveTaskToBack(true)
+                    return
+                }
+                webView.evaluateJavascript(
+                    "(function(){ try { return typeof window.__godwitHandleBack === 'function' ? window.__godwitHandleBack() : 'exit'; } catch (e) { return 'exit'; } })()"
+                ) { raw ->
+                    val cleaned = raw?.trim()?.trim('"')
+                    if (cleaned != "handled") {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
     }
 
     override fun onStart() {

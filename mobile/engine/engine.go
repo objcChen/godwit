@@ -110,13 +110,14 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 
 	ctx, cancel := context.WithCancel(context.Background())
 	svc, err := core.New(ctx, core.Options{
-		DataDir:       dataDir,
-		AutoSync:      true,
-		LabelMail:     true,
-		SecurityMail:  true,
-		SummarizeMail: true,
-		Keyring:       globalKeyringProxy,
-		AppVersion:    engineVersion,
+		DataDir:        dataDir,
+		AutoSync:       true,
+		LabelMail:      true,
+		SecurityMail:   true,
+		SummarizeMail:  true,
+		Keyring:        globalKeyringProxy,
+		AppVersion:     engineVersion,
+		SystemLanguage: detectMobileSystemLanguage(),
 	})
 	if err != nil {
 		cancel()
@@ -124,6 +125,15 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 	}
 
 	uiCtx := core.WithUISession(ctx, svc)
+	// If settings migrated from macOS selected the macOS-only system-translation
+	// plugin, automatically clear it on mobile when no SystemTranslator exists so
+	// translation seamlessly falls back to the configured LLM model.
+	if svc.SystemTranslator() == nil {
+		if st, serr := svc.GetSettings(uiCtx); serr == nil && st.Translator == "plugin/system-translation" {
+			st.Translator = ""
+			_, _ = svc.SetSettings(uiCtx, st)
+		}
+	}
 	_ = svc.SetUIForeground(uiCtx, true)
 	svc.SetInboxOnly(false)
 	api, err := newHTTPServer(e, svc, uiCtx, token, cacheDir, e.oauth)
@@ -567,4 +577,24 @@ func (e *Engine) watchNewMail(ctx context.Context, svc *core.Service, notifier N
 			}
 		}
 	}
+}
+
+func detectMobileSystemLanguage() string {
+	for _, k := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+		if v == "" || v == "c" || v == "posix" {
+			continue
+		}
+		if strings.HasPrefix(v, "zh") {
+			if strings.Contains(v, "tw") || strings.Contains(v, "hk") || strings.Contains(v, "hant") {
+				return "zh-Hant"
+			}
+			return "zh-Hans"
+		}
+		if idx := strings.IndexAny(v, "._@"); idx > 0 {
+			return v[:idx]
+		}
+		return v
+	}
+	return "zh-Hans"
 }

@@ -1,16 +1,18 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { ArrowLeft, ChevronRight, Mail, Sliders, Sparkles, Tags } from 'lucide-react';
-import { useApp } from '../state/AppContext';
+import { useSwipeBack } from '../lib/useSwipeBack';
+import { useApp, type SettingsSection } from '../state/AppContext';
 import { AccountsSettings } from './settings/AccountsSettings';
 import { AISettings } from './settings/AISettings';
 import { GeneralSettings } from './settings/GeneralSettings';
 import { RulesViewsLabelsSettings } from './settings/RulesViewsLabelsSettings';
 
-type Section = 'root' | 'accounts' | 'ai' | 'rules' | 'general';
-
 export const SettingsView: React.FC = () => {
-  const { connection, t } = useApp();
-  const [section, setSection] = useState<Section>('root');
+  const { connection, settingsSection: section, setSettingsSection: setSection, t } = useApp();
+  const swipe = useSwipeBack({
+    onBack: () => setSection('root'),
+    enabled: section !== 'root',
+  });
 
   const sectionTitle =
     section === 'accounts'
@@ -24,7 +26,7 @@ export const SettingsView: React.FC = () => {
             : t('settingsTitle');
 
   const rows: Array<{
-    id: Section;
+    id: SettingsSection;
     title: string;
     desc: string;
     icon: React.ReactNode;
@@ -61,7 +63,18 @@ export const SettingsView: React.FC = () => {
   ];
 
   return (
-    <div className="flex h-full flex-col bg-background">
+    <div
+      className="flex h-full flex-col bg-background"
+      {...swipe.bind}
+      style={
+        swipe.offsetX > 0
+          ? {
+              transform: `translate3d(${swipe.offsetX}px, 0, 0)`,
+              transition: swipe.dragging ? 'none' : 'transform 180ms ease-out',
+            }
+          : undefined
+      }
+    >
       <header className="glass-bar shrink-0 border-b border-border px-3 py-2.5 pt-safe">
         <div className="flex items-center gap-2">
           {section !== 'root' && (
