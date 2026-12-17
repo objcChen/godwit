@@ -232,9 +232,10 @@ func TestSystemProxyPinsAddress(t *testing.T) {
 	defer img.Close()
 	proxy, asked := connectProxy(t, img.Listener.Addr().String())
 	fakeDNS(t, map[string][]string{
-		"images.example": {"93.184.216.34"},
-		"fake.example":   {"198.18.0.7"},
-		"lan.example":    {"192.168.1.1"},
+		"images.example":   {"93.184.216.34"},
+		"poisoned.example": {"108.160.170.39", "2001::82d3:f96"},
+		"fake.example":     {"198.18.0.7"},
+		"lan.example":      {"192.168.1.1"},
 	})
 	proxyURL, _ := url.Parse(proxy.URL)
 	SystemProxy = func(*url.URL) *url.URL { return proxyURL }
@@ -242,8 +243,11 @@ func TestSystemProxyPinsAddress(t *testing.T) {
 
 	c := NewClient(false)
 	data, _, _, _, err := Fetch(t.Context(), c, "http://images.example/a.png")
-	if err != nil || !bytes.Equal(data, pic) || asked.Load() != "93.184.216.34:80" {
-		t.Fatalf("through the proxy: %v, asked %v", err, asked.Load())
+	if err != nil || !bytes.Equal(data, pic) || asked.Load() != "images.example:80" {
+		t.Fatalf("through a local proxy by name: %v, asked %v", err, asked.Load())
+	}
+	if _, _, _, _, err := Fetch(t.Context(), c, "http://poisoned.example/a.png"); err != nil || asked.Load() != "poisoned.example:80" {
+		t.Errorf("poisoned DNS answer through local proxy goes by name: %v, asked %v", err, asked.Load())
 	}
 	if _, _, _, _, err := Fetch(t.Context(), c, "http://fake.example/a.png"); err != nil || asked.Load() != "fake.example:80" {
 		t.Errorf("a fake-ip name goes to a proxy on this computer by name: %v, asked %v", err, asked.Load())

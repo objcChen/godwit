@@ -104,10 +104,6 @@ func NewTransport(allowLoopback bool) *Transport {
 		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 			return nil, ErrHost
 		}
-		addrs, fake, err := resolve(ctx, host)
-		if err != nil {
-			return nil, err
-		}
 		var proxy *url.URL
 		if SystemProxy != nil {
 			scheme, _ := ctx.Value(schemeKey{}).(string) // RoundTrip's; the dial's context keeps the request's values
@@ -116,13 +112,35 @@ func NewTransport(allowLoopback bool) *Transport {
 			}
 			proxy = SystemProxy(&url.URL{Scheme: scheme, Host: address})
 		}
+		if proxy != nil && sysproxy.OnThisComputer(proxy.Hostname()) {
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if !PublicIP(ip.Unmap()) {
+					return nil, ErrHost
+				}
+				return dialProxy(ctx, proxy, address)
+			}
+			if strings.HasSuffix(host, ".local") {
+				return nil, ErrHost
+			}
+			if answers, err := lookup(ctx, "ip", host); err == nil {
+				for _, a := range answers {
+					a = a.Unmap()
+					if a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() {
+						return nil, ErrHost
+					}
+				}
+			}
+			return dialProxy(ctx, proxy, address)
+		}
+		addrs, fake, err := resolve(ctx, host)
+		if err != nil {
+			return nil, err
+		}
 		switch {
 		case proxy == nil:
 			return dialPinned(ctx, network, addrs, port, func(ip netip.Addr) bool { return PublicIP(ip) || fake && fakeIP.Contains(ip) })
 		case !fake:
 			return dialProxy(ctx, proxy, net.JoinHostPort(addrs[0].String(), port))
-		case sysproxy.OnThisComputer(proxy.Hostname()):
-			return dialProxy(ctx, proxy, address) // the fake address means nothing to the proxy; the name does
 		}
 		return nil, ErrHost // a proxy elsewhere has no idea what our fake-ip resolver meant
 	}
