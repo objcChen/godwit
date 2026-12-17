@@ -102,7 +102,11 @@ func (e *Engine) Start(dataDir string, cacheDir string, token string, keyring Ke
 		return 0, fmt.Errorf("godwitmobile: create cacheDir: %w", err)
 	}
 
-	globalKeyringProxy.set(newBridgeKeyring(keyring))
+	kr := newBridgeKeyring(keyring)
+	globalKeyringProxy.set(kr)
+	if err := consumeSeedKeyring(dataDir, kr); err != nil {
+		return 0, fmt.Errorf("godwitmobile: import seed keyring: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	svc, err := core.New(ctx, core.Options{

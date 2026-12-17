@@ -1,6 +1,11 @@
 package godwitmobile
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,5 +152,48 @@ func (m *memoryKeyring) Delete(service, user string) error {
 		return core.ErrSecretNotFound
 	}
 	delete(m.data, k)
+	return nil
+}
+
+const seedKeyringFilename = ".seed-keyring.json"
+
+type seedKeyringEntry struct {
+	Service string `json:"service"`
+	User    string `json:"user"`
+	Secret  string `json:"secret"`
+}
+
+// consumeSeedKeyring imports a one-time staged credential bundle from
+// <dataDir>/.seed-keyring.json into the native KeyringBridge (Android Keystore
+// / iOS Keychain), then overwrites and deletes the staged file before core.New
+// opens the database.
+func consumeSeedKeyring(dataDir string, kr core.Keyring) error {
+	seedPath := filepath.Join(dataDir, seedKeyringFilename)
+	raw, err := os.ReadFile(seedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var entries []seedKeyringEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("parse %s: %w", seedKeyringFilename, err)
+	}
+	for _, entry := range entries {
+		if entry.Service == "" || entry.User == "" {
+			continue
+		}
+		if err := kr.Set(entry.Service, entry.User, entry.Secret); err != nil {
+			return fmt.Errorf("store %s/%s: %w", entry.Service, entry.User, err)
+		}
+	}
+	if len(raw) > 0 {
+		zeros := make([]byte, len(raw))
+		_ = os.WriteFile(seedPath, zeros, 0o600)
+	}
+	if err := os.Remove(seedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", seedKeyringFilename, err)
+	}
 	return nil
 }
