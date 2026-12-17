@@ -18,6 +18,8 @@ func TestNormalizeBaseURL(t *testing.T) {
 		{"https://example.com/proxy%23tenant/v1", "https://example.com/proxy%23tenant/v1"},
 		{"https://example.com/a%3Fb%2Fc/v1/models", "https://example.com/a%3Fb%2Fc/v1"},
 		{"http://[::1]:8080/v1", "http://[::1]:8080/v1"},
+		{"http://example.com/v1", "http://example.com/v1"},
+		{"http://203.0.113.10:8080/v1", "http://203.0.113.10:8080/v1"},
 	}
 	for _, c := range ok {
 		got, err := NormalizeBaseURL(c.in)
@@ -25,7 +27,7 @@ func TestNormalizeBaseURL(t *testing.T) {
 			t.Errorf("%q: got %q, %v; want %q", c.in, got, err, c.want)
 		}
 	}
-	for _, in := range []string{"http://example.com/v1", "https://u:p@x/v1", "ftp://x", "", "  "} {
+	for _, in := range []string{"https://u:p@x/v1", "ftp://x", "", "  "} {
 		if got, err := NormalizeBaseURL(in); err == nil {
 			t.Errorf("%q accepted as %q", in, got)
 		}

@@ -2,7 +2,6 @@ package ai
 
 import (
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 )
@@ -27,9 +26,7 @@ func NormalizeBaseURL(raw string) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil {
 		return "", ErrBaseURLInvalid
 	}
-	host := u.Hostname()
-	loopback := host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
-	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+	if u.Scheme != "https" && u.Scheme != "http" {
 		return "", ErrBaseURLScheme
 	}
 	p := strings.TrimRight(u.EscapedPath(), "/")
