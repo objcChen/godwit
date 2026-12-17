@@ -436,6 +436,18 @@ func TestSanitizeShadowAndGradient(t *testing.T) {
 	assert.Equal(t, "", css(t, `.a { background-image: linear-gradient(red, url(https://evil.example/x.png)) }`))
 	safe, _, _ := mail.Sanitize(`<p style="box-shadow:0 3px 20px rgba(0,0,0,0.12)">x</p>`, nil, false)
 	assert.Contains(t, safe, "box-shadow: 0 3px 20px rgba(0,0,0,0.12)")
+	safe, _, _ = mail.Sanitize(`<div style="background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#ffffff">x</div>`, nil, false)
+	assert.Contains(t, safe, "background: linear-gradient(135deg,#0f172a,#1e3a8a)")
+	assert.Contains(t, safe, "color: #ffffff")
+	safe, _, _ = mail.Sanitize(`<div style="background-image:linear-gradient(160deg, rgba(255,255,255,0.55) 0%, #eee 100%)">x</div>`, nil, false)
+	assert.Contains(t, safe, "background-image: linear-gradient(160deg, rgba(255,255,255,0.55) 0%, #eee 100%)")
+	safe, _, _ = mail.Sanitize(`<div style="background:linear-gradient(red, url(https://evil.example/x.png));color:red">x</div>`, nil, false)
+	assert.NotContains(t, safe, "url(")
+	assert.NotContains(t, safe, "linear-gradient")
+	assert.Contains(t, safe, "color: red")
+	safe, _, _ = mail.Sanitize(`<div style="background:expression(alert(1));color:red">x</div>`, nil, false)
+	assert.NotContains(t, safe, "expression")
+	assert.Contains(t, safe, "color: red")
 }
 
 // A background shorthand's address moves to data-bg, and what it says of

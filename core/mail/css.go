@@ -376,7 +376,8 @@ func schemeFeature(ts []*scanner.Token) (scheme string, n int) {
 // valueFuncs are the functions a value may use.
 var valueFuncs = map[string]bool{
 	"rgb(": true, "rgba(": true, "hsl(": true, "hsla(": true, "calc(": true,
-	"linear-gradient(": true, "radial-gradient(": true, "repeating-linear-gradient(": true, "repeating-radial-gradient(": true,
+	"linear-gradient(": true, "radial-gradient(": true, "conic-gradient(": true,
+	"repeating-linear-gradient(": true, "repeating-radial-gradient(": true, "repeating-conic-gradient(": true,
 }
 
 // safeValue reports whether v is made of plain tokens only.
@@ -449,8 +450,14 @@ func splitBackground(style string) (rest, addr string) {
 		var keep []*scanner.Token
 		for _, layer := range splitAt(d[colon+1:], ",") {
 			var rest []*scanner.Token
+			depth := 0
 			for _, t := range layer {
-				if t.Type == scanner.TokenURI && addr == "" {
+				switch {
+				case t.Type == scanner.TokenFunction || isChar(t, "("):
+					depth++
+				case isChar(t, ")") && depth > 0:
+					depth--
+				case depth == 0 && t.Type == scanner.TokenURI && addr == "":
 					if u := remoteAddr(t.Value); u != "" {
 						addr = u
 						continue

@@ -27,8 +27,9 @@ const (
 	dataScheme = "godwit-data:"
 )
 
-// Safe CSS values: no parentheses except rgb()/rgba(), so url(), expression() and @import cannot occur.
-var cssValue = regexp.MustCompile(`(?i)^([a-z0-9#%.,/\s'"\-+_]|rgba?\([0-9.,\s%]*\))+$`)
+// Safe inline CSS values use safeValue (in css.go), matching <style> sheets:
+// plain tokens and safe functions (rgb/rgba/hsl/hsla/calc/gradients) only,
+// so url(), expression() and @import cannot occur.
 
 var cssProps = []string{
 	"color", "background-color", "font-family", "font-size", "font-weight", "font-style", "text-align",
@@ -61,7 +62,8 @@ func policy() *bluemonday.Policy {
 	// cellspacing="0" closes the gaps in a card made of bgcolor cells
 	p.AllowAttrs("cellspacing", "cellpadding", "border").Matching(bluemonday.Integer).OnElements("table")
 	p.AllowAttrs(bgAttr).Matching(remoteURL).Globally() // set by prepare from a background url()
-	p.AllowStyles(cssProps...).Matching(cssValue).Globally()
+	p.AllowStyles(cssProps...).MatchingHandler(safeValue).Globally()
+	p.AllowStyles("background-image").MatchingHandler(safeValue).Globally()
 	p.AllowURLSchemes("http", "https", "mailto", strings.TrimSuffix(cidScheme, ":"), strings.TrimSuffix(dataScheme, ":"))
 	p.RequireNoFollowOnLinks(false)
 	return p
