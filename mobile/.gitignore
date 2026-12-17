@@ -1,0 +1,26 @@
+# Compiled mobile engine artifacts & app bundles (kept on disk, not in git)
+artifacts/
+
+# JavaScript / TypeScript dependencies & build output
+**/node_modules/
+app/dist/
+**/*.tsbuildinfo
+
+# Android build outputs & generated assets
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/app/src/main/assets/public/
+android/local.properties
+
+# iOS Pods, build outputs & vendored XCFramework copy
+ios/App/Pods/
+ios/App/App/public/
+ios/App/Frameworks/GodwitCore.xcframework/
+ios/build/
+ios/DerivedData/
+**/*.xcuserstate
+
+# OS metadata
+**/.DS_Store

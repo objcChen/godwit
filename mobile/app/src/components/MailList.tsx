@@ -1,0 +1,571 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Archive,
+  Check,
+  CheckCheck,
+  CheckSquare,
+  Clock,
+  FolderInput,
+  Mail,
+  MailOpen,
+  Menu,
+  Paperclip,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { avatarColor, formatRelativeDate, getInitials, parseSenderName } from '../lib/format';
+import { rpc } from '../lib/rpc';
+import { useApp } from '../state/AppContext';
+import type { ThreadSummary } from '../types/godwit';
+
+export const MailList: React.FC = () => {
+  const {
+    mailbox,
+    threads,
+    nextCursor,
+    drafts,
+    outbox,
+    foldersByAccount,
+    labels,
+    loadingThreads,
+    syncing,
+    refreshThreads,
+    refreshMetadata,
+    triggerSync,
+    setDrawerOpen,
+    openThread,
+    openCompose,
+    locale,
+    t,
+    showToast,
+  } = useApp();
+
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [showMoveSheet, setShowMoveSheet] = useState(false);
+  const [showLabelSheet, setShowLabelSheet] = useState(false);
+
+  const selectionMode = selectedIds.size > 0;
+
+  const headerTitle = useMemo(() => {
+    if (mailbox.kind === 'unified') return t(mailbox.titleKey);
+    if (mailbox.kind === 'drafts') return t('drafts');
+    if (mailbox.kind === 'outbox') return t('outbox');
+    return mailbox.title;
+  }, [mailbox, t]);
+
+  const visibleThreads = useMemo(() => {
+    if (!unreadOnly) return threads;
+    return threads.filter((th) => th.Unread > 0);
+  }, [threads, unreadOnly]);
+
+  const toggleSelect = (threadId: number, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(threadId)) next.delete(threadId);
+      else next.add(threadId);
+      return next;
+    });
+  };
+
+  const getMessageIdsForThreads = async (threadIds: number[]): Promise<number[]> => {
+    const lists = await Promise.all(
+      threadIds.map(async (tid) => {
+        const th = await rpc.getThread(tid);
+        return (th.Messages ?? []).map((m) => m.ID);
+      }),
+    );
+    return lists.flat();
+  };
+
+  const handleToggleStar = async (th: ThreadSummary, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const full = await rpc.getThread(th.ID);
+      const latestId = full.Messages?.[full.Messages.length - 1]?.ID;
+      if (!latestId) return;
+      if (th.Flagged > 0) {
+        await rpc.setFlags([latestId], [], ['\\Flagged']);
+      } else {
+        await rpc.setFlags([latestId], ['\\Flagged'], []);
+      }
+      await refreshThreads(false);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleBulkArchive = async () => {
+    const ids = Array.from(selectedIds);
+    try {
+      await rpc.archiveThreads(ids);
+      setSelectedIds(new Set());
+      showToast(t('archivedMsg'), 'success');
+      await refreshThreads(false);
+      await refreshMetadata();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    try {
+      const msgIds = await getMessageIdsForThreads(ids);
+      if (msgIds.length) await rpc.deleteMessages(msgIds);
+      setSelectedIds(new Set());
+      showToast(t('movedToTrash'), 'success');
+      await refreshThreads(false);
+      await refreshMetadata();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleBulkRead = async (markRead: boolean) => {
+    const ids = Array.from(selectedIds);
+    try {
+      const msgIds = await getMessageIdsForThreads(ids);
+      if (msgIds.length) {
+        await rpc.setFlags(msgIds, markRead ? ['\\Seen'] : [], markRead ? [] : ['\\Seen']);
+      }
+      setSelectedIds(new Set());
+      await refreshThreads(false);
+      await refreshMetadata();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleBulkMove = async (folderId: number) => {
+    const ids = Array.from(selectedIds);
+    try {
+      const msgIds = await getMessageIdsForThreads(ids);
+      if (msgIds.length) await rpc.moveMessages(msgIds, folderId);
+      setSelectedIds(new Set());
+      setShowMoveSheet(false);
+      await refreshThreads(false);
+      await refreshMetadata();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleBulkLabel = async (labelId: number) => {
+    const ids = Array.from(selectedIds);
+    try {
+      const msgIds = await getMessageIdsForThreads(ids);
+      if (msgIds.length) await rpc.setLabel(msgIds, labelId, true);
+      setSelectedIds(new Set());
+      setShowLabelSheet(false);
+      await refreshThreads(false);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    try {
+      if (mailbox.kind === 'unified') {
+        await rpc.markAllAsRead({ Unified: mailbox.unified });
+      } else if (mailbox.kind === 'folder') {
+        await rpc.markAllAsRead({ FolderID: mailbox.folderId });
+      } else if (mailbox.kind === 'label') {
+        await rpc.markAllAsRead({ LabelID: mailbox.labelId });
+      }
+      await refreshThreads(false);
+      await refreshMetadata();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const allFolders = Object.values(foldersByAccount).flat();
+
+  return (
+    <div className="flex h-full flex-col bg-background">
+      {/* Top App Bar */}
+      {selectionMode ? (
+        <header className="glass-bar sticky top-0 z-20 flex items-center justify-between border-b border-border px-3 py-2.5 pt-safe">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('cancel')}
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <span className="text-sm font-semibold">{t('selectedCount', { n: selectedIds.size })}</span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleBulkArchive}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('archive')}
+              title={t('archive')}
+            >
+              <Archive className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleBulkDelete}
+              className="rounded-lg p-2 text-destructive hover:bg-muted"
+              aria-label={t('delete')}
+              title={t('delete')}
+            >
+              <Trash2 className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBulkRead(true)}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('markRead')}
+              title={t('markRead')}
+            >
+              <MailOpen className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBulkRead(false)}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('markUnread')}
+              title={t('markUnread')}
+            >
+              <Mail className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLabelSheet(true)}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('applyLabel')}
+              title={t('applyLabel')}
+            >
+              <Tag className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMoveSheet(true)}
+              className="rounded-lg p-2 hover:bg-muted"
+              aria-label={t('move')}
+              title={t('move')}
+            >
+              <FolderInput className="w-5 h-5" />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="glass-bar sticky top-0 z-20 border-b border-border pt-safe">
+          <div className="flex items-center justify-between px-3 py-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                className="rounded-xl p-2 hover:bg-muted"
+                aria-label="Open menu"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <h1 className="truncate text-lg font-semibold">{headerTitle}</h1>
+            </div>
+            <div className="flex items-center gap-1">
+              {mailbox.kind !== 'drafts' && mailbox.kind !== 'outbox' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setUnreadOnly((v) => !v)}
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                      unreadOnly ? 'bg-brand text-brand-foreground' : 'bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    {unreadOnly ? t('unreadOnly') : t('allMail')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleMarkAllRead}
+                    className="rounded-xl p-2 text-muted-foreground hover:bg-muted"
+                    title={t('markAllRead')}
+                    aria-label={t('markAllRead')}
+                  >
+                    <CheckCheck className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => void triggerSync()}
+                disabled={syncing}
+                className="rounded-xl p-2 text-muted-foreground hover:bg-muted disabled:opacity-50"
+                aria-label={t('syncNow')}
+                title={t('syncNow')}
+              >
+                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin text-brand' : ''}`} />
+              </button>
+            </div>
+          </div>
+        </header>
+      )}
+
+      {/* List Body */}
+      <div className="flex-1 overflow-y-auto divide-y divide-border pb-24">
+        {/* Drafts view */}
+        {mailbox.kind === 'drafts' && (
+          drafts.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-20 text-center text-muted-foreground">
+              <Mail className="w-10 h-10 mb-3 opacity-35" />
+              <p className="text-sm">{t('noData')}</p>
+            </div>
+          ) : (
+            drafts.map((d) => (
+              <div
+                key={d.ID}
+                onClick={() => openCompose({ draft: d })}
+                className="flex cursor-pointer items-start justify-between gap-3 px-4 py-3.5 hover:bg-muted/60 active:bg-muted"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                      {t('folderDrafts')}
+                    </span>
+                    <span className="truncate text-sm font-medium">{d.To?.join(', ') || '(No recipients)'}</span>
+                  </div>
+                  <div className="mt-1 truncate text-sm font-semibold">{d.Subject || '(No Subject)'}</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">{formatRelativeDate(d.UpdatedAt, locale)}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    await rpc.deleteDraft(d.ID);
+                    await refreshMetadata();
+                  }}
+                  className="rounded-lg p-2 text-muted-foreground hover:text-destructive"
+                  aria-label={t('delete')}
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))
+          )
+        )}
+
+        {/* Outbox view */}
+        {mailbox.kind === 'outbox' && (
+          outbox.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-20 text-center text-muted-foreground">
+              <Clock className="w-10 h-10 mb-3 opacity-35" />
+              <p className="text-sm">{t('noData')}</p>
+            </div>
+          ) : (
+            outbox.map((item) => (
+              <div key={item.ID} className="flex items-start justify-between gap-3 px-4 py-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                      {item.State}
+                    </span>
+                    <span className="truncate text-sm font-medium">{item.To?.join(', ')}</span>
+                  </div>
+                  <div className="mt-1 truncate text-sm font-semibold">{item.Subject}</div>
+                  {item.SendAt && (
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      {t('sendLater')}: {new Date(item.SendAt).toLocaleString()}
+                    </div>
+                  )}
+                  {item.LastError && (
+                    <div className="mt-1 text-xs text-destructive">{item.LastError}</div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await rpc.cancelOutbox(item.ID);
+                    await refreshMetadata();
+                  }}
+                  className="rounded-lg border border-border px-2.5 py-1 text-xs font-medium hover:bg-muted"
+                >
+                  {t('cancel')}
+                </button>
+              </div>
+            ))
+          )
+        )}
+
+        {/* Threads view */}
+        {mailbox.kind !== 'drafts' && mailbox.kind !== 'outbox' && (
+          <>
+            {loadingThreads && visibleThreads.length === 0 && (
+              <div className="flex items-center justify-center py-16 text-sm text-muted-foreground">
+                <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                {t('loading')}
+              </div>
+            )}
+
+            {!loadingThreads && visibleThreads.length === 0 && (
+              <div className="flex flex-col items-center justify-center py-20 text-center text-muted-foreground">
+                <Mail className="w-10 h-10 mb-3 opacity-35" />
+                <p className="text-sm">{t('emptyInbox')}</p>
+              </div>
+            )}
+
+            {visibleThreads.map((th) => {
+              const sender = parseSenderName(th.From);
+              const unread = th.Unread > 0;
+              const selected = selectedIds.has(th.ID);
+              const securityStatus = th.Security?.Status;
+
+              return (
+                <div
+                  key={th.ID}
+                  onClick={() => (selectionMode ? toggleSelect(th.ID) : openThread(th.ID))}
+                  className={`flex cursor-pointer items-start gap-3 px-4 py-3.5 transition ${
+                    selected ? 'bg-brand/10' : 'hover:bg-muted/50 active:bg-muted'
+                  }`}
+                >
+                  {/* Avatar / Multi-select checkbox */}
+                  <button
+                    type="button"
+                    onClick={(e) => toggleSelect(th.ID, e)}
+                    className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white transition ${
+                      selected ? 'bg-brand' : avatarColor(sender.email || sender.name)
+                    }`}
+                    aria-label={selected ? 'Deselect thread' : 'Select thread'}
+                  >
+                    {selected ? <Check className="w-5 h-5" /> : getInitials(sender.name)}
+                  </button>
+
+                  {/* Content */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-brand" aria-label="Unread" />}
+                        <span className={`truncate text-sm ${unread ? 'font-bold text-foreground' : 'font-medium text-foreground/90'}`}>
+                          {sender.name}
+                        </span>
+                        {th.Count > 1 && (
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            {th.Count}
+                          </span>
+                        )}
+                        {securityStatus === 'verified' && (
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
+                        )}
+                        {(securityStatus === 'warning' || securityStatus === 'danger') && (
+                          <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                        )}
+                      </div>
+                      <span className={`shrink-0 text-xs ${unread ? 'font-semibold text-brand' : 'text-muted-foreground'}`}>
+                        {formatRelativeDate(th.LastDate, locale)}
+                      </span>
+                    </div>
+
+                    <div className={`mt-0.5 truncate text-sm ${unread ? 'font-semibold text-foreground' : 'text-foreground/85'}`}>
+                      {th.Subject || '(No Subject)'}
+                    </div>
+
+                    <div className="mt-0.5 flex items-center justify-between gap-2">
+                      <p className="line-clamp-1 text-xs text-muted-foreground">{th.Snippet}</p>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {th.HasAttachments && <Paperclip className="w-3.5 h-3.5 text-muted-foreground" />}
+                        <button
+                          type="button"
+                          onClick={(e) => void handleToggleStar(th, e)}
+                          className="p-0.5 text-muted-foreground hover:text-amber-500"
+                          aria-label={th.Flagged > 0 ? t('unstar') : t('star')}
+                        >
+                          <Star
+                            className={`w-4 h-4 ${th.Flagged > 0 ? 'fill-amber-400 text-amber-400' : ''}`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {nextCursor && (
+              <div className="p-4 text-center">
+                <button
+                  type="button"
+                  onClick={() => void refreshThreads(true)}
+                  disabled={loadingThreads}
+                  className="rounded-xl border border-border px-4 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50"
+                >
+                  {t('loadMore')}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Move Folder Sheet */}
+      {showMoveSheet && (
+        <div className="fixed inset-0 z-50 flex items-end bg-black/40" onClick={() => setShowMoveSheet(false)}>
+          <div
+            className="w-full max-h-[70vh] overflow-y-auto rounded-t-2xl bg-card p-4 pb-safe shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-base font-semibold">{t('moveToFolder')}</h2>
+              <button type="button" onClick={() => setShowMoveSheet(false)} className="p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              {allFolders.map((f) => (
+                <button
+                  key={f.ID}
+                  type="button"
+                  onClick={() => void handleBulkMove(f.ID)}
+                  className="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm hover:bg-muted"
+                >
+                  <span>{f.Name}</span>
+                  <span className="text-xs text-muted-foreground">{f.Role}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Label Sheet */}
+      {showLabelSheet && (
+        <div className="fixed inset-0 z-50 flex items-end bg-black/40" onClick={() => setShowLabelSheet(false)}>
+          <div
+            className="w-full max-h-[70vh] overflow-y-auto rounded-t-2xl bg-card p-4 pb-safe shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-base font-semibold">{t('manageLabels')}</h2>
+              <button type="button" onClick={() => setShowLabelSheet(false)} className="p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              {labels.map((lbl) => (
+                <button
+                  key={lbl.ID}
+                  type="button"
+                  onClick={() => void handleBulkLabel(lbl.ID)}
+                  className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm hover:bg-muted"
+                >
+                  <CheckSquare className="w-4 h-4" style={{ color: lbl.Color || '#3b82f6' }} />
+                  <span>{lbl.Name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

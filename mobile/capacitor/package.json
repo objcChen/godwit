@@ -1,0 +1,22 @@
+{
+  "name": "godwit-mobile-capacitor",
+  "version": "1.46.0",
+  "private": true,
+  "description": "Capacitor native shell host for Godwit mobile (iOS & Android)",
+  "scripts": {
+    "cap:sync": "cap sync",
+    "cap:sync:ios": "cap sync ios",
+    "cap:sync:android": "cap sync android",
+    "cap:copy": "cap copy",
+    "cap:update": "cap update"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.4",
+    "@capacitor/core": "^6.2.4",
+    "@capacitor/ios": "^6.2.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.4",
+    "typescript": "^5.7.3"
+  }
+}
